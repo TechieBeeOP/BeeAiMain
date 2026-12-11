@@ -2,6 +2,8 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.speech.tts.TextToSpeech
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.BeeAiDatabase
@@ -10,10 +12,11 @@ import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.PreferencesRepository
 import com.example.data.remote.DirectApiClient
+import com.example.data.remote.ImagePayload
 import com.example.data.repository.ChatRepository
-import com.example.model.ApiProvider
-import com.example.model.AiModelCatalog
 import com.example.model.AiModel
+import com.example.model.AiModelCatalog
+import com.example.model.ApiProvider
 import com.example.model.AttachmentItem
 import com.example.model.ChatMode
 import com.example.model.ConnectionStatus
@@ -24,7 +27,9 @@ import com.example.model.Modality
 import com.example.model.ModelFilterTab
 import com.example.utils.AttachmentHelper
 import com.example.utils.VoiceRecognizerHelper
+import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +38,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class BeeAiUiState(
   val isDarkTheme: Boolean = false,
@@ -40,7 +46,7 @@ data class BeeAiUiState(
   val modality: Modality = Modality.AUTO,
   val primaryModelId: String = AiModelCatalog.MAX_ROUTER_ID,
   val secondaryModelId: String = "gemini-3.8-flash-high",
-    val connectionStatus: ConnectionStatus = ConnectionStatus.CONNECTED,
+  val connectionStatus: ConnectionStatus = ConnectionStatus.CONNECTED,
   val availableModels: List<AiModel> = AiModelCatalog.defaultModels,
   val conversations: List<ConversationEntity> = emptyList(),
   val activeConversationId: String? = null,
@@ -58,8 +64,8 @@ data class BeeAiUiState(
   val isAttachSheetOpen: Boolean = false,
   val isModalityMenuOpen: Boolean = false,
   val isModelSheetOpen: Boolean = false,
-    val isSettingsOpen: Boolean = false,
-    val isIconPreviewOpen: Boolean = false,
+  val isSettingsOpen: Boolean = false,
+  val isIconPreviewOpen: Boolean = false,
   val zoomedMediaUrl: String? = null,
   val previewHtmlCode: String? = null,
   val snackbarMessage: String? = null,
@@ -88,23 +94,46 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   private val activeConversationId = MutableStateFlow<String?>(null)
   private val draftState = MutableStateFlow(DraftOverlayState())
 
-  // সিঙ্গেল প্রম্পট মোড: প্রতি টার্নে শুধু একটা উত্তর (A) ট্র্যাক করা হয়।
   private var activeMessageAId: String? = null
   private var lastMediaA = ""
   private var doneA = false
+  private var speakNextReply = false
+
+  private var tts: TextToSpeech? = null
+  private var isTtsReady = false
+
+  init {
+    tts =
+      TextToSpeech(application) { status ->
+        if (status == TextToSpeech.SUCCESS) {
+          val bnResult = tts?.setLanguage(Locale("bn", "BD"))
+          if (bnResult == TextToSpeech.LANG_MISSING_DATA ||
+            bnResult == TextToSpeech.LANG_NOT_SUPPORTED
+          ) {
+            tts?.setLanguage(Locale.US)
+          }
+          isTtsReady = true
+        }
+      }
+  }
 
   private val voiceHelper =
     VoiceRecognizerHelper(
       context = application,
       onPartial = { partial -> updatePromptText(partial) },
-      onFinal = { finalText -> updatePromptText(finalText) },
+      onFinal = { finalText ->
+        updatePromptText(finalText)
+        if (finalText.isNotBlank()) {
+          speakNextReply = true
+          sendPrompt()
+        }
+      },
       onRms = { rms -> draftState.value = draftState.value.copy(voiceRmsAmplitude = rms) },
       onError = { err -> draftState.value = draftState.value.copy(snackbarMessage = err) },
       onFinished = {
         draftState.value = draftState.value.copy(isListeningVoice = false, voiceRmsAmplitude = 0f)
       },
     )
-
 
   private val activeMessagesFlow =
     activeConversationId.flatMapLatest { convId ->
@@ -132,7 +161,6 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         val msgs = values[4] as List<MessageEntity>
         val convId = values[5] as String?
         val draft = values[6] as DraftOverlayState
-        
 
         BeeAiUiState(
           isDarkTheme = prefs.isDarkTheme,
@@ -172,7 +200,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       }
       .stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = BeeAiUiState(),
       )
 
@@ -201,7 +229,6 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     draftState.value = draftState.value.copy(promptText = text, mentionQuery = mention)
   }
 
-  // সিঙ্গেল মোড: "@" দিয়ে মডেল বাছলে শুধু প্রাইমারি মডেল বদলায়, মোড বদলায় না।
   fun insertMentionModel(model: AiModel) {
     val current = draftState.value.promptText
     val atIndex = current.lastIndexOf('@')
@@ -223,7 +250,6 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch { prefsRepo.setDarkTheme(dark) }
   }
 
-  // সিঙ্গেল প্রম্পট মোড ছাড়া অন্য মোড সমর্থিত নয়, তাই সবসময় DIRECT রাখা হয়।
   fun selectChatMode(mode: ChatMode) {
     viewModelScope.launch { prefsRepo.setChatMode(ChatMode.DIRECT) }
   }
@@ -233,7 +259,6 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     draftState.value = draftState.value.copy(isModalityMenuOpen = false)
   }
 
-  // সিঙ্গেল মোড: সবসময় প্রাইমারি মডেল বদলায়। asSecondary-এর জন্য আলাদা মডেল নেই।
   fun selectModel(model: AiModel, asSecondary: Boolean = false) {
     val state = uiState.value
     viewModelScope.launch {
@@ -281,6 +306,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun startNewChat() {
+    tts?.stop()
     activeConversationId.value = null
     activeMessageAId = null
     resetTurnFlags()
@@ -294,6 +320,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun openConversation(conversationId: String) {
+    tts?.stop()
     activeConversationId.value = conversationId
     activeMessageAId = null
     resetTurnFlags()
@@ -301,342 +328,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun deleteConversation(conversationId: String) {
-    val targetTitle =
-      uiState.value.conversations.firstOrNull { it.id == conversationId }?.title.orEmpty()
-    if (targetTitle.isNotBlank()) {
-    }
     viewModelScope.launch {
       chatRepo.deleteConversation(conversationId)
       if (activeConversationId.value == conversationId) {
-        activeConversationId.value = null
-      }
-    }
-  }
-
-  fun attachUri(uri: Uri, defaultName: String = "Attachment") {
-    viewModelScope.launch {
-      val item = AttachmentHelper.readAttachment(getApplication(), uri, defaultName)
-      val updated = (draftState.value.pendingAttachments + item).distinctBy { it.uriString }
-      draftState.value =
-        draftState.value.copy(
-          pendingAttachments = updated,
-          isAttachSheetOpen = false,
-        )
-    }
-  }
-
-  fun attachUris(uris: List<Uri>) {
-    if (uris.isEmpty()) return
-    viewModelScope.launch {
-      val loaded =
-        uris.mapIndexed { idx, uri ->
-          AttachmentHelper.readAttachment(getApplication(), uri, "Attachment_${idx + 1}")
-        }
-      val updated = (draftState.value.pendingAttachments + loaded).distinctBy { it.uriString }
-      draftState.value =
-        draftState.value.copy(
-          pendingAttachments = updated,
-          isAttachSheetOpen = false,
-        )
-    }
-  }
-
-  fun removeAttachment(uriString: String) {
-    draftState.value =
-      draftState.value.copy(
-        pendingAttachments = draftState.value.pendingAttachments.filterNot { it.uriString == uriString }
-      )
-  }
-
-  fun clearAttachment() {
-    draftState.value = draftState.value.copy(pendingAttachments = emptyList())
-  }
-
-  fun startVoiceListening() {
-    draftState.value = draftState.value.copy(isListeningVoice = true)
-    voiceHelper.startListening()
-  }
-
-  fun stopVoiceListening() {
-    voiceHelper.stopListening()
-    draftState.value = draftState.value.copy(isListeningVoice = false, voiceRmsAmplitude = 0f)
-  }
-
-  fun sendPrompt() {
-    val state = uiState.value
-    val prompt = state.promptText.trim()
-    val attachments = state.pendingAttachments
-    if (prompt.isEmpty() && attachments.isEmpty()) return
-
-    val finalPrompt =
-      prompt.ifEmpty {
-        if (attachments.size == 1) {
-          "Analyze attached ${attachments.first().displayName}"
-        } else {
-          "Analyze attached ${attachments.size} files: ${attachments.joinToString(", ") { it.displayName }}"
-        }
-      }
-    val combinedNames = attachments.joinToString(", ") { it.displayName }
-    val firstAttachment = attachments.firstOrNull()
-
-    val convId = state.activeConversationId ?: UUID.randomUUID().toString()
-    // নতুন কথোপকথনের শিরোনাম হবে প্রথম প্রম্পট; পরের প্রম্পটে শিরোনাম বদলাবে না।
-    val existingTitle = state.conversations.firstOrNull { it.id == convId }?.title
-    val conversationTitle = existingTitle ?: finalPrompt
-    activeConversationId.value = convId
-
-    val turnGroupId = UUID.randomUUID().toString()
-    val userMsgId = UUID.randomUUID().toString()
-    val msgAId = UUID.randomUUID().toString()
-
-    activeMessageAId = msgAId
-    resetTurnFlags()
-
-    // সিঙ্গেল মোড: শুধু প্রাইমারি মডেল।
-    val modelForTurn = state.primaryModel
-
-    draftState.value =
-      draftState.value.copy(
-        promptText = "",
-        pendingAttachments = emptyList(),
-        mentionQuery = null,
-        isStreaming = true,
-        isViewMoreExpanded = false,
-      )
-
-    viewModelScope.launch {
-      chatRepo.saveConversation(
-        id = convId,
-        title = conversationTitle,
-        chatMode = ChatMode.DIRECT,
-        modality = state.modality,
-        primaryModelId = modelForTurn.id,
-        secondaryModelId = state.secondaryModelId,
-      )
-      chatRepo.insertMessage(
-        id = userMsgId,
-        conversationId = convId,
-        turnGroupId = turnGroupId,
-        role = MessageRole.USER,
-        modelId = "user",
-        content = finalPrompt,
-        attachmentUri = firstAttachment?.uriString.orEmpty(),
-        attachmentName = combinedNames,
-      )
-
-      val routed =
-        if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
-          AiModelCatalog.resolveMaxRouteTarget(state.modality, finalPrompt)
-        } else {
-          modelForTurn
-        }
-      chatRepo.insertMessage(
-        id = msgAId,
-        conversationId = convId,
-        turnGroupId = turnGroupId,
-        role = MessageRole.ASSISTANT_A,
-        modelId = routed.id,
-        revealedModelName =
-          if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
-            "Max → ${routed.name}"
-          } else {
-            modelForTurn.name
-          },
-        content = "",
-        isStreaming = true,
-      )
-
-      runDirectApiTurn(state, msgAId, finalPrompt)
-    }
-  }
-
-  /** Sends the prompt straight to the provider whose API key the user saved. */
-  private suspend fun runDirectApiTurn(
-    state: BeeAiUiState,
-    messageId: String,
-    prompt: String,
-  ) {
-    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
-    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
-    DirectApiClient.complete(config, prompt).fold(
-      onSuccess = { reply ->
-        chatRepo.updateStreamingMessage(
-          id = messageId,
-          content = reply.ifBlank { "(The provider returned an empty reply.)" },
-          mediaUrl = "",
-          mediaType = "",
-          isStreaming = false,
-        )
-        draftState.value = draftState.value.copy(isStreaming = false)
-      },
-      onFailure = { error ->
-        val reason = error.message ?: "Unknown error"
-        chatRepo.updateStreamingMessage(
-          id = messageId,
-          content = "API error: $reason",
-          mediaUrl = "",
-          mediaType = "",
-          isStreaming = false,
-        )
-        draftState.value =
-          draftState.value.copy(isStreaming = false, snackbarMessage = "API error: $reason")
-      },
-    )
-  }
-
-  // ব্যবহারকারী উত্তর থামালে বর্তমান কনটেন্ট ও মিডিয়া অক্ষত রেখে স্ট্রিমিং বন্ধ করা হয়।
-  fun stopStreaming() {
-    draftState.value = draftState.value.copy(isStreaming = false)
-    viewModelScope.launch {
-      val id = activeMessageAId ?: return@launch
-      val existing = uiState.value.messages.firstOrNull { it.id == id } ?: return@launch
-      chatRepo.updateStreamingMessage(
-        id = id,
-        content = existing.content,
-        mediaUrl = existing.mediaUrl,
-        mediaType = existing.mediaType,
-        isStreaming = false,
-      )
-    }
-  }
-
-  private fun resetTurnFlags() {
-    lastMediaA = ""
-    doneA = false
-  }
-
-  fun saveGeneratedMedia(mediaPathOrUrl: String) {
-    viewModelScope.launch {
-      val result = AttachmentHelper.saveMediaToGallery(getApplication(), mediaPathOrUrl)
-      draftState.value =
-        draftState.value.copy(
-          snackbarMessage =
-            result.fold(
-              onSuccess = { it },
-              onFailure = { "Could not save media: ${it.message}" },
-            )
-        )
-    }
-  }
-
-  fun setAttachSheetOpen(open: Boolean) {
-    draftState.value = draftState.value.copy(isAttachSheetOpen = open)
-  }
-
-  fun setModalityMenuOpen(open: Boolean) {
-    draftState.value = draftState.value.copy(isModalityMenuOpen = open)
-  }
-
-  fun setModelSheetOpen(open: Boolean) {
-    draftState.value = draftState.value.copy(isModelSheetOpen = open)
-  }
-
-  fun setModelFilterTab(tab: ModelFilterTab) {
-    draftState.value = draftState.value.copy(modelFilterTab = tab)
-  }
-
-  fun setModelSearchQuery(query: String) {
-    draftState.value = draftState.value.copy(modelSearchQuery = query)
-  }
-
-  fun setSettingsOpen(open: Boolean) {
-    draftState.value = draftState.value.copy(isSettingsOpen = open)
-  }
-
-  fun setApiKeyDialogOpen(open: Boolean) {
-    draftState.value = draftState.value.copy(isApiKeyOpen = open)
-  }
-
-  fun saveApiConfig(providerId: String, apiKey: String, model: String, baseUrl: String) {
-    val provider = ApiProvider.fromId(providerId) ?: ApiProvider.GEMINI
-    val cleanKey = apiKey.trim()
-    val cleanModel = model.trim()
-    val cleanBase = baseUrl.trim().ifBlank { provider.defaultBaseUrl }
-    if (cleanKey.isEmpty()) {
-      clearApiConfig()
-      return
-    }
-    if (cleanModel.isEmpty()) {
-      draftState.value =
-        draftState.value.copy(snackbarMessage = "Enter a model name for ${provider.label}.")
-      return
-    }
-    viewModelScope.launch {
-      prefsRepo.setApiConfig(provider.id, cleanKey, cleanModel, cleanBase)
-      prefsRepo.setSelectedModels(
-        DirectApiCatalog.modelIdFor(provider.id, cleanModel),
-        uiState.value.secondaryModelId,
-      )
-      draftState.value =
-        draftState.value.copy(
-          isApiKeyOpen = false,
-          snackbarMessage = "Using ${provider.label} with your key",
-        )
-    }
-  }
-
-  fun clearApiConfig() {
-    viewModelScope.launch {
-      prefsRepo.clearApiConfig()
-      prefsRepo.setSelectedModels(AiModelCatalog.MAX_ROUTER_ID, uiState.value.secondaryModelId)
-      draftState.value =
-        draftState.value.copy(isApiKeyOpen = false, snackbarMessage = "API key removed")
-    }
-  }
-
-  fun setIconPreviewOpen(open: Boolean) {
-    draftState.value = draftState.value.copy(isIconPreviewOpen = open)
-  }
-
-  fun setZoomedMediaUrl(url: String?) {
-    draftState.value = draftState.value.copy(zoomedMediaUrl = url)
-  }
-
-  fun setPreviewHtmlCode(html: String?) {
-    draftState.value = draftState.value.copy(previewHtmlCode = html)
-  }
-
-  fun showMessage(msg: String) {
-    draftState.value = draftState.value.copy(snackbarMessage = msg)
-  }
-
-  fun clearSnackbar() {
-    draftState.value = draftState.value.copy(snackbarMessage = null)
-  }
-
-  override fun onCleared() {
-    super.onCleared()
-    voiceHelper.stopListening()
-  }
-}
-
-enum class QuickActionType {
-  BUILD_WEBSITE,
-  GENERATE_IMAGES,
-  SEARCH_WEB,
-  VIDEO,
-  CODING,
-  HARD_PROMPTS,
-  CUSTOM_API,
-}
-
-private data class DraftOverlayState(
-  val promptText: String = "",
-  val pendingAttachments: List<AttachmentItem> = emptyList(),
-  val isListeningVoice: Boolean = false,
-  val voiceRmsAmplitude: Float = 0f,
-  val isStreaming: Boolean = false,
-  val isViewMoreExpanded: Boolean = false,
-  val mentionQuery: String? = null,
-  val modelFilterTab: ModelFilterTab = ModelFilterTab.TEXT,
-  val modelSearchQuery: String = "",
-  val isAttachSheetOpen: Boolean = false,
-  val isModalityMenuOpen: Boolean = false,
-  val isModelSheetOpen: Boolean = false,
-    val isSettingsOpen: Boolean = false,
-    val isApiKeyOpen: Boolean = false,
-  val isIconPreviewOpen: Boolean = false,
-  val zoomedMediaUrl: String? = null,
-  val previewHtmlCode: String? = null,
-  val snackbarMessage: String? = null,
-)
+        activeConversation
