@@ -62,99 +62,193 @@ object DirectApiClient {
     withContext(Dispatchers.IO) {
       runCatching {
         if (config.apiKey.isBlank()) {
-          throw DirectApiException("Add your Gemini API key in Settings first.")
+          throw DirectApiException("আগে Settings থেকে আপনার Gemini API Key যুক্ত করুন।")
         }
 
         val base =
           config.baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com" }
+        val cleanPrompt = prompt.trim().ifEmpty { "Create an artistic variation of this image" }
 
-        val candidateModels =
+        // ১. ইউজারের API Key দিয়ে Google থেকে লাইভ ইমেজ মডেলগুলোর তালিকা খুঁজে বের করা
+        val discoveredModels = discoverGeminiImageModels(base, config.apiKey.trim())
+        val fallbackList =
           listOf(
-            config.model.trim(),
             "gemini-2.5-flash-image",
-            "gemini-2.0-flash-exp-image-generation",
-          ).filter { it.isNotBlank() }.distinct()
-
-        val partsArray = JSONArray()
-        if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
-          partsArray.put(
-            JSONObject().put(
-              "inline_data",
-              JSONObject()
-                .put("mime_type", referenceImage.mimeType)
-                .put("data", referenceImage.base64Data),
-            )
+            "gemini-2.0-flash-preview-image-generation",
+            "imagen-3.0-generate-002",
+            "imagen-4.0-generate-001",
           )
-        }
-        partsArray.put(
-          JSONObject().put(
-            "text",
-            prompt.trim().ifEmpty { "Create an artistic variation of this image" }
-          )
-        )
+        val allModels = (discoveredModels + fallbackList).distinct()
 
-        val body =
-          JSONObject()
-            .put(
-              "contents",
-              JSONArray().put(
-                JSONObject()
-                  .put("role", "user")
-                  .put("parts", partsArray)
-              ),
-            )
-            .put(
-              "generationConfig",
-              JSONObject().put(
-                "responseModalities",
-                JSONArray().put("TEXT").put("IMAGE"),
-              ),
-            )
-            .toString()
+        var quotaExhausted = false
+        var lastDetail = ""
 
-        var lastError = "Gemini free tier did not return an image."
-        for (modelName in candidateModels) {
-          val url =
-            "$base/v1beta/models/$modelName:generateContent?key=${config.apiKey.trim()}"
-          val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
-
-          val resultPayload =
-            runCatching {
-              val json = execute(request)
-              val parts =
-                json.optJSONArray("candidates")
-                  ?.optJSONObject(0)
-                  ?.optJSONObject("content")
-                  ?.optJSONArray("parts")
-
-              if (parts != null) {
-                for (i in 0 until parts.length()) {
-                  val inline =
-                    parts.optJSONObject(i)?.optJSONObject("inlineData")
-                      ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
-                  val data = inline?.optString("data").orEmpty()
-                  val mime =
-                    inline?.optString("mimeType").orEmpty().ifBlank {
-                      inline?.optString("mime_type").orEmpty().ifBlank { "image/png" }
-                    }
-                  if (data.isNotBlank()) {
-                    return@runCatching ImagePayload(base64Data = data, mimeType = mime)
-                  }
-                }
-              }
-              throw DirectApiException(
-                errorMessageFrom(json) ?: "Model $modelName returned text only without an image."
+        for (modelName in allModels) {
+          val attempt =
+            if (modelName.contains("imagen", ignoreCase = true)) {
+              tryImagenPredict(base, config.apiKey.trim(), modelName, cleanPrompt)
+            } else {
+              tryGeminiGenerateContentImage(
+                base = base,
+                apiKey = config.apiKey.trim(),
+                modelName = modelName,
+                prompt = cleanPrompt,
+                referenceImage = referenceImage,
               )
             }
 
-          if (resultPayload.isSuccess) {
-            return@runCatching resultPayload.getOrThrow()
-          } else {
-            lastError = resultPayload.exceptionOrNull()?.message ?: lastError
+          if (attempt.isSuccess) {
+            return@runCatching attempt.getOrThrow()
+          }
+
+          val errMsg = attempt.exceptionOrNull()?.message.orEmpty()
+          lastDetail = errMsg
+          if (errMsg.contains("429") ||
+            errMsg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+            errMsg.contains("quota", ignoreCase = true)
+          ) {
+            quotaExhausted = true
           }
         }
-        throw DirectApiException(lastError)
+
+        if (quotaExhausted) {
+          throw DirectApiException(
+            "আজকের মতো আপনার Google Gemini ছবি তৈরির ফ্রি লিমিট শেষ হয়েছে (অথবা ফ্রি টিয়ারে ইমেজ জেনারেশন কোটা 0 করা আছে)।"
+          )
+        }
+
+        val availableSummary =
+          if (discoveredModels.isEmpty()) {
+            "আপনার বর্তমান ফ্রি API Key-তে Google কোনো ইমেজ জেনারেশন মডেল চালু রাখেনি।"
+          } else {
+            "সক্রিয় মডেল পাওয়া গেছে (${discoveredModels.joinToString(", ")}), কিন্তু ছবি তৈরি করা যায়নি: $lastDetail"
+          }
+        throw DirectApiException(availableSummary)
       }
+    }
+
+  private fun discoverGeminiImageModels(base: String, apiKey: String): List<String> {
+    return runCatching {
+      val url = "$base/v1beta/models?key=$apiKey"
+      val request = Request.Builder().url(url).get().build()
+      val json = execute(request)
+      val modelsArray = json.optJSONArray("models") ?: return@runCatching emptyList()
+      val matched = mutableListOf<String>()
+      for (i in 0 until modelsArray.length()) {
+        val obj = modelsArray.optJSONObject(i) ?: continue
+        val rawName = obj.optString("name").removePrefix("models/")
+        val methods = obj.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
+        val isImageModel =
+          rawName.contains("image", ignoreCase = true) ||
+            rawName.contains("imagen", ignoreCase = true)
+        val isSupported =
+          methods.contains("generateContent", ignoreCase = true) ||
+            methods.contains("predict", ignoreCase = true)
+        if (isImageModel && isSupported) {
+          matched.add(rawName)
+        }
+      }
+      matched
+    }.getOrDefault(emptyList())
+  }
+
+  private fun tryGeminiGenerateContentImage(
+    base: String,
+    apiKey: String,
+    modelName: String,
+    prompt: String,
+    referenceImage: ImagePayload?,
+  ): Result<ImagePayload> =
+    runCatching {
+      val url = "$base/v1beta/models/$modelName:generateContent?key=$apiKey"
+      val partsArray = JSONArray()
+      if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
+        partsArray.put(
+          JSONObject().put(
+            "inline_data",
+            JSONObject()
+              .put("mime_type", referenceImage.mimeType)
+              .put("data", referenceImage.base64Data),
+          )
+        )
+      }
+      partsArray.put(JSONObject().put("text", prompt))
+
+      val body =
+        JSONObject()
+          .put(
+            "contents",
+            JSONArray().put(
+              JSONObject()
+                .put("role", "user")
+                .put("parts", partsArray)
+            ),
+          )
+          .put(
+            "generationConfig",
+            JSONObject().put(
+              "responseModalities",
+              JSONArray().put("TEXT").put("IMAGE"),
+            ),
+          )
+          .toString()
+
+      val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
+      val json = execute(request)
+      val parts =
+        json.optJSONArray("candidates")
+          ?.optJSONObject(0)
+          ?.optJSONObject("content")
+          ?.optJSONArray("parts")
+
+      if (parts != null) {
+        for (i in 0 until parts.length()) {
+          val inline =
+            parts.optJSONObject(i)?.optJSONObject("inlineData")
+              ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
+          val data = inline?.optString("data").orEmpty()
+          val mime =
+            inline?.optString("mimeType").orEmpty().ifBlank {
+              inline?.optString("mime_type").orEmpty().ifBlank { "image/png" }
+            }
+          if (data.isNotBlank()) {
+            return@runCatching ImagePayload(base64Data = data, mimeType = mime)
+          }
+        }
+      }
+      throw DirectApiException(errorMessageFrom(json) ?: "No image returned by $modelName")
+    }
+
+  private fun tryImagenPredict(
+    base: String,
+    apiKey: String,
+    modelName: String,
+    prompt: String,
+  ): Result<ImagePayload> =
+    runCatching {
+      val url = "$base/v1beta/models/$modelName:predict?key=$apiKey"
+      val body =
+        JSONObject()
+          .put(
+            "instances",
+            JSONArray().put(JSONObject().put("prompt", prompt)),
+          )
+          .put(
+            "parameters",
+            JSONObject().put("sampleCount", 1),
+          )
+          .toString()
+
+      val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
+      val json = execute(request)
+      val predictions = json.optJSONArray("predictions")
+      val first = predictions?.optJSONObject(0)
+      val b64 = first?.optString("bytesBase64Encoded").orEmpty()
+      val mime = first?.optString("mimeType").orEmpty().ifBlank { "image/png" }
+      if (b64.isNotBlank()) {
+        return@runCatching ImagePayload(base64Data = b64, mimeType = mime)
+      }
+      throw DirectApiException(errorMessageFrom(json) ?: "No image bytes returned by $modelName")
     }
 
   fun modelsEndpointHint(provider: ApiProvider): String =
