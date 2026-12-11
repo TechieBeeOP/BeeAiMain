@@ -249,6 +249,43 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     return resolveConfigForState(state)
   }
 
+  /**
+   * Resolves Cloudflare token and optional account ID from savedConfigs / current apiKey / baseUrl.
+   * Users can enter either just the token in API Key, or "<TOKEN>|<ACCOUNT_ID>" / "<TOKEN>:<ACCOUNT_ID>",
+   * or put the Account ID in Base URL.
+   */
+  private fun resolveCloudflareCredentials(state: BeeAiUiState): Pair<String, String> {
+    val cfEntry =
+      state.savedConfigs.entries.firstOrNull { (slot, cfg) ->
+        cfg.isUsable &&
+          (slot.contains("cloudflare", ignoreCase = true) ||
+            slot.contains("cf", ignoreCase = true) ||
+            cfg.model.contains("flux", ignoreCase = true) ||
+            cfg.model.contains("@cf/", ignoreCase = true) ||
+            cfg.baseUrl.contains("cloudflare", ignoreCase = true))
+      }?.value
+
+    val activeCfg = cfEntry ?: resolveConfigForState(state)
+
+    val rawKey =
+      if (activeCfg.apiKey.isNotBlank()) activeCfg.apiKey.trim()
+      else state.apiKey.trim()
+
+    val rawBase =
+      if (activeCfg.baseUrl.isNotBlank()) activeCfg.baseUrl.trim()
+      else state.apiBaseUrl.trim()
+
+    val accountFromBase =
+      when {
+        rawBase.contains("accounts/", ignoreCase = true) ->
+          rawBase.substringAfter("accounts/", "").substringBefore("/").trim()
+        rawBase.matches(Regex("^[a-fA-F0-9]{16,}$")) -> rawBase.trim()
+        else -> ""
+      }
+
+    return rawKey to accountFromBase
+  }
+
   fun updatePromptText(text: String) {
     val atIndex = text.lastIndexOf('@')
     val mention =
@@ -595,7 +632,13 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     prompt: String,
     referenceImages: List<ImagePayload>,
   ) {
-    DirectApiClient.generateCloudflareFluxImage(prompt = prompt).fold(
+    val (cfToken, cfAccountId) = resolveCloudflareCredentials(state)
+
+    DirectApiClient.generateCloudflareFluxImage(
+      prompt = prompt,
+      accountId = cfAccountId,
+      apiToken = cfToken,
+    ).fold(
       onSuccess = { generatedPayload ->
         val localPath = saveBase64ImageToCache(generatedPayload).orEmpty()
         if (localPath.isBlank()) {
