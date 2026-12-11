@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -80,6 +82,7 @@ import com.example.ui.theme.OrbViolet
 fun FloatingInputCard(
   promptText: String,
   pendingAttachment: AttachmentItem?,
+  pendingAttachments: List<AttachmentItem> = listOfNotNull(pendingAttachment),
   modality: Modality,
   modelPillLabel: String,
   primaryModelBrand: ModelBrand,
@@ -91,6 +94,7 @@ fun FloatingInputCard(
   onPromptChange: (String) -> Unit,
   onMentionSelect: (AiModel) -> Unit,
   onClearAttachment: () -> Unit,
+  onRemoveAttachment: (String) -> Unit = { onClearAttachment() },
   onOpenAttachSheet: () -> Unit,
   onCameraShortcut: () -> Unit,
   onVoiceClick: () -> Unit,
@@ -153,7 +157,11 @@ fun FloatingInputCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f),
               ) {
-                ModelBrandIcon(brand = model.brand, size = 24.dp)
+                ModelBrandIcon(
+                  brand = model.brand,
+                  size = 24.dp,
+                  fallbackLabel = model.name,
+                )
                 Column {
                   Text(
                     text = "@${model.name}",
@@ -207,58 +215,66 @@ fun FloatingInputCard(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
-        // Attachment preview chip
-        AnimatedVisibility(visible = pendingAttachment != null) {
-          pendingAttachment?.let { att ->
-            Surface(
-              shape = RoundedCornerShape(14.dp),
-              color = colors.primaryAccent.copy(alpha = 0.12f),
-              border = BorderStroke(1.dp, colors.primaryAccent.copy(alpha = 0.28f)),
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Multi-attachment horizontal preview strip
+        AnimatedVisibility(visible = pendingAttachments.isNotEmpty()) {
+          Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            pendingAttachments.forEach { att ->
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = colors.primaryAccent.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, colors.primaryAccent.copy(alpha = 0.28f)),
               ) {
-                if (att.isImage || att.isVideo) {
-                  AsyncImage(
-                    model = att.uriString,
-                    contentDescription = att.displayName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)),
-                  )
-                } else {
-                  Icon(
-                    imageVector = Icons.Rounded.Description,
-                    contentDescription = att.displayName,
-                    tint = colors.primaryAccent,
-                    modifier = Modifier.size(22.dp),
-                  )
-                }
-                Column(modifier = Modifier.weight(1f, fill = false)) {
-                  Text(
-                    text = att.displayName,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
-                  Text(
-                    text = att.sizeLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.textSecondary,
-                  )
-                }
-                IconButton(
-                  onClick = onClearAttachment,
-                  modifier = Modifier.size(28.dp).testTag("clear_attachment_button"),
+                Row(
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Remove attachment",
-                    tint = colors.textSecondary,
-                    modifier = Modifier.size(16.dp),
-                  )
+                  if (att.isImage || att.isVideo) {
+                    AsyncImage(
+                      model = att.uriString,
+                      contentDescription = att.displayName,
+                      contentScale = ContentScale.Crop,
+                      modifier = Modifier.size(38.dp).clip(RoundedCornerShape(8.dp)),
+                    )
+                  } else {
+                    Icon(
+                      imageVector = Icons.Rounded.Description,
+                      contentDescription = att.displayName,
+                      tint = colors.primaryAccent,
+                      modifier = Modifier.size(22.dp),
+                    )
+                  }
+                  Column(modifier = Modifier.widthIn(max = 120.dp)) {
+                    Text(
+                      text = att.displayName,
+                      style = MaterialTheme.typography.labelLarge,
+                      color = colors.textPrimary,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    if (att.sizeLabel.isNotBlank()) {
+                      Text(
+                        text = att.sizeLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary,
+                      )
+                    }
+                  }
+                  IconButton(
+                    onClick = { onRemoveAttachment(att.uriString) },
+                    modifier = Modifier.size(26.dp).testTag("clear_attachment_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.Close,
+                      contentDescription = "Remove attachment",
+                      tint = colors.textSecondary,
+                      modifier = Modifier.size(15.dp),
+                    )
+                  }
                 }
               }
             }
@@ -292,7 +308,7 @@ fun FloatingInputCard(
             )
           }
 
-          val hasPayload = promptText.isNotBlank() || pendingAttachment != null
+          val hasPayload = promptText.isNotBlank() || pendingAttachments.isNotEmpty()
           val buttonBrush =
             Brush.linearGradient(
               colors = listOf(colors.primaryAccent, OrbViolet)
@@ -511,6 +527,7 @@ fun FloatingInputCard(
                 ModelBrandIcon(
                   brand = primaryModelBrand,
                   size = 18.dp,
+                  fallbackLabel = modelPillLabel,
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
