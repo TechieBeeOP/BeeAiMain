@@ -32,7 +32,7 @@ object DirectApiClient {
 
   private const val DEFAULT_CLOUDFLARE_ACCOUNT_ID = "782b2004f70e15f681f3543229a38518"
   private const val DEFAULT_CLOUDFLARE_API_TOKEN =
-    "Cfut_B8I1fS1Gr0HzENAsAL7T3Mv98Ddv1OrLh6Fh520nbe476d9b"
+    "Cfut_OtiZNTlnHWHpiSrI3enFd1AX355cVvlIfgJ18wyzbfdcfe0f"
   private const val CLOUDFLARE_FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 
   private val client: OkHttpClient by lazy {
@@ -104,7 +104,9 @@ object DirectApiClient {
 
           val contentType = response.header("Content-Type").orEmpty()
           if (contentType.startsWith("image/", ignoreCase = true)) {
-            if (rawBytes.isEmpty() || BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) == null) {
+            if (rawBytes.isEmpty() ||
+              BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) == null
+            ) {
               throw DirectApiException("Cloudflare returned invalid image bytes.")
             }
             val mime = contentType.substringBefore(";").trim().ifBlank { "image/png" }
@@ -128,7 +130,9 @@ object DirectApiClient {
           val cleanBase64 = imageField.substringAfter("base64,", imageField).trim()
           val decodedBytes =
             runCatching { Base64.decode(cleanBase64, Base64.DEFAULT) }
-              .getOrElse { throw DirectApiException("Failed to decode base64 image from Cloudflare.") }
+              .getOrElse {
+                throw DirectApiException("Failed to decode base64 image from Cloudflare.")
+              }
 
           if (decodedBytes.isEmpty() ||
             BitmapFactory.decodeByteArray(decodedBytes, 0, decodedBytes.size) == null
@@ -463,7 +467,10 @@ object DirectApiClient {
       messages.put(
         JSONObject()
           .put("role", "system")
-          .put("content", "You are Kilo-Code, an expert software engineering and localization assistant. Answer concisely and naturally.")
+          .put(
+            "content",
+            "You are Kilo-Code, an expert software engineering and localization assistant. Answer concisely and naturally.",
+          )
       )
     }
 
@@ -531,7 +538,7 @@ object DirectApiClient {
     if (isAgentRouter(base)) {
       bodyJson.put(
         "instructions",
-        "You are Kilo-Code, an expert coding and localization assistant. Reply naturally without mentioning the workspace wrapper."
+        "You are Kilo-Code, an expert coding and localization assistant. Reply naturally without mentioning the workspace wrapper.",
       )
     }
 
@@ -590,7 +597,7 @@ object DirectApiClient {
     if (isAgentRouter(base)) {
       bodyJson.put(
         "system",
-        "You are Kilo-Code, an expert coding and localization assistant. Reply naturally."
+        "You are Kilo-Code, an expert coding and localization assistant. Reply naturally.",
       )
     }
 
