@@ -50,19 +50,50 @@ object DirectApiClient {
     }
 
   /**
-   * ফ্রি কোটায় কোনো API Key খরচ ছাড়াই ইমেজ জেনারেশন (Pollinations Free Endpoint)।
-   * সরাসরি ভ্যালিড ইমেজ URL রিটার্ন করে যা চ্যাট বাবলে প্রিভিউ ও গ্যালারিতে সেভ করা যায়।
+   * ফ্রি ইমেজ জেনারেশন (Text-to-Image এবং Vision-guided Image-to-Image)।
+   * যদি রেফারেন্স ছবি (referenceImage) দেওয়া থাকে, তবে প্রথমে ফ্রি Gemini Vision
+   * ছবিটি বিশ্লেষণ করে নিখুঁত ইংরেজি ইমেজ-প্রম্পট তৈরি করে এবং সেই প্রম্পট দিয়ে
+   * Pollinations Free Endpoint থেকে নতুন ছবি জেনারেট করে।
    */
-  suspend fun generateFreeImageUrl(prompt: String): Result<String> =
+  suspend fun generateFreeImageUrl(
+    prompt: String,
+    referenceImage: ImagePayload? = null,
+    visionConfig: DirectApiConfig? = null,
+  ): Result<String> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val cleanPrompt = prompt.trim().ifEmpty { "A beautiful digital artwork" }
-        val encoded = URLEncoder.encode(cleanPrompt, "UTF-8")
+        val basePrompt = prompt.trim().ifEmpty { "Create a creative variation of this image" }
+
+        val finalImagePrompt =
+          if (referenceImage != null &&
+            referenceImage.base64Data.isNotBlank() &&
+            visionConfig != null &&
+            visionConfig.isUsable
+          ) {
+            val visionInstruction =
+              """
+              Analyze the attached reference image in detail (subject, pose, facial expression, clothing, colors, lighting, camera angle, and artistic style).
+              Then combine it with the user's request: "$basePrompt"
+              Output ONLY a single, highly detailed English image generation prompt (max 90 words) that recreates or modifies the reference image according to the user's request. Do not include any explanations, markdown, or extra text.
+              """.trimIndent()
+
+            runCatching {
+              when (visionConfig.provider.style) {
+                ApiStyle.GEMINI -> callGemini(visionConfig, visionInstruction, referenceImage)
+                ApiStyle.OPENAI ->
+                  callOpenAiCompatible(visionConfig, visionInstruction, referenceImage)
+                else -> basePrompt
+              }
+            }.getOrDefault(basePrompt).trim().removeSurrounding("\"")
+          } else {
+            basePrompt
+          }
+
+        val encoded = URLEncoder.encode(finalImagePrompt, "UTF-8")
         val seed = (System.currentTimeMillis() % 100000).toInt()
         val imageUrl =
           "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&nologo=true"
 
-        // ইমেজটি জেনারেট হয়ে রেডি হওয়া পর্যন্ত একবার নিশ্চিত করা
         val request = Request.Builder().url(imageUrl).get().build()
         client.newCall(request).execute().use { response ->
           if (!response.isSuccessful) {
@@ -70,6 +101,73 @@ object DirectApiClient {
           }
         }
         imageUrl
+      }
+    }
+
+  /**
+   * নেটিভ Gemini Image-to-Image এন্ডপয়েন্ট (যদি কখনো নেটিভ ইমেজ আউটপুট সাপোর্টেড
+   * কোনো ফ্রি মডেল ব্যবহার করা হয়, যেমন gemini-2.0-flash-exp-image-generation)।
+   */
+  suspend fun generateNativeGeminiImageBase64(
+    config: DirectApiConfig,
+    prompt: String,
+    referenceImage: ImagePayload? = null,
+  ): Result<String> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val base = config.baseUrl.trim().trimEnd('/')
+        val url =
+          "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
+
+        val partsArray = JSONArray()
+        if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
+          partsArray.put(
+            JSONObject().put(
+              "inline_data",
+              JSONObject()
+                .put("mime_type", referenceImage.mimeType)
+                .put("data", referenceImage.base64Data),
+            )
+          )
+        }
+        partsArray.put(JSONObject().put("text", prompt))
+
+        val body =
+          JSONObject()
+            .put(
+              "contents",
+              JSONArray().put(
+                JSONObject()
+                  .put("role", "user")
+                  .put("parts", partsArray)
+              ),
+            )
+            .put(
+              "generationConfig",
+              JSONObject().put(
+                "responseModalities",
+                JSONArray().put("TEXT").put("IMAGE"),
+              ),
+            )
+            .toString()
+
+        val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
+        val json = execute(request)
+        val parts =
+          json.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+
+        if (parts != null) {
+          for (i in 0 until parts.length()) {
+            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData")
+              ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
+            val data = inline?.optString("data").orEmpty()
+            if (data.isNotBlank()) return@runCatching data
+          }
+        }
+        throw DirectApiException("No native image returned by model.")
       }
     }
 
