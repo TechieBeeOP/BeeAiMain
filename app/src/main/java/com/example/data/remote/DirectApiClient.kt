@@ -3,7 +3,6 @@ package com.example.data.remote
 import com.example.model.ApiProvider
 import com.example.model.ApiStyle
 import com.example.model.DirectApiConfig
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -45,7 +44,7 @@ object DirectApiClient {
     withContext(Dispatchers.IO) {
       runCatching {
         if (!config.isUsable) {
-          throw DirectApiException("Add a provider, a model name and an API key in Settings first.")
+          throw DirectApiException("Add your Gemini API key in Settings first.")
         }
         when (config.provider.style) {
           ApiStyle.GEMINI -> callGemini(config, prompt, image, audio)
@@ -55,79 +54,26 @@ object DirectApiClient {
       }
     }
 
-  suspend fun generateFreeImageUrl(
-    prompt: String,
-    referenceImage: ImagePayload? = null,
-    visionConfig: DirectApiConfig? = null,
-  ): Result<String> =
-    withContext(Dispatchers.IO) {
-      runCatching {
-        val basePrompt = prompt.trim().ifEmpty { "Create a creative variation of this image" }
-
-        val finalImagePrompt =
-          if (referenceImage != null &&
-            referenceImage.base64Data.isNotBlank() &&
-            visionConfig != null &&
-            visionConfig.isUsable
-          ) {
-            val visionInstruction =
-              """
-              Analyze the attached reference image in detail (subject, pose, facial expression, clothing, colors, lighting, camera angle, and artistic style).
-              Then combine it with the user's request: "$basePrompt"
-              Output ONLY a single, highly detailed English image generation prompt (max 90 words) that recreates or modifies the reference image according to the user's request. Do not include any explanations, markdown, or extra text.
-              """.trimIndent()
-
-            runCatching {
-              when (visionConfig.provider.style) {
-                ApiStyle.GEMINI -> callGemini(visionConfig, visionInstruction, referenceImage, null)
-                ApiStyle.OPENAI ->
-                  callOpenAiCompatible(visionConfig, visionInstruction, referenceImage)
-                else -> basePrompt
-              }
-            }.getOrDefault(basePrompt).trim().removeSurrounding("\"")
-          } else {
-            basePrompt
-          }
-
-        val encoded = URLEncoder.encode(finalImagePrompt, "UTF-8")
-        val seed = (System.currentTimeMillis() % 100000).toInt()
-        val candidateUrls =
-          listOf(
-            "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&model=flux&nologo=true",
-            "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&model=turbo&nologo=true",
-            "https://image.pollinations.ai/prompt/$encoded?width=768&height=768&seed=$seed&nologo=true",
-          )
-
-        var lastError = "Image server unavailable"
-        for (url in candidateUrls) {
-          val request = Request.Builder().url(url).get().build()
-          val ok =
-            runCatching {
-              client.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                  true
-                } else {
-                  lastError = "HTTP ${response.code}"
-                  false
-                }
-              }
-            }.getOrDefault(false)
-          if (ok) return@runCatching url
-        }
-        throw DirectApiException("Image server error: $lastError")
-      }
-    }
-
-  suspend fun generateNativeGeminiImageBase64(
+  suspend fun generateGeminiNativeImage(
     config: DirectApiConfig,
     prompt: String,
     referenceImage: ImagePayload? = null,
-  ): Result<String> =
+  ): Result<ImagePayload> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val base = config.baseUrl.trim().trimEnd('/')
-        val url =
-          "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
+        if (config.apiKey.isBlank()) {
+          throw DirectApiException("Add your Gemini API key in Settings first.")
+        }
+
+        val base =
+          config.baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com" }
+
+        val candidateModels =
+          listOf(
+            config.model.trim(),
+            "gemini-2.5-flash-image",
+            "gemini-2.0-flash-exp-image-generation",
+          ).filter { it.isNotBlank() }.distinct()
 
         val partsArray = JSONArray()
         if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
@@ -140,7 +86,12 @@ object DirectApiClient {
             )
           )
         }
-        partsArray.put(JSONObject().put("text", prompt))
+        partsArray.put(
+          JSONObject().put(
+            "text",
+            prompt.trim().ifEmpty { "Create an artistic variation of this image" }
+          )
+        )
 
         val body =
           JSONObject()
@@ -161,23 +112,48 @@ object DirectApiClient {
             )
             .toString()
 
-        val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
-        val json = execute(request)
-        val parts =
-          json.optJSONArray("candidates")
-            ?.optJSONObject(0)
-            ?.optJSONObject("content")
-            ?.optJSONArray("parts")
+        var lastError = "Gemini free tier did not return an image."
+        for (modelName in candidateModels) {
+          val url =
+            "$base/v1beta/models/$modelName:generateContent?key=${config.apiKey.trim()}"
+          val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
 
-        if (parts != null) {
-          for (i in 0 until parts.length()) {
-            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData")
-              ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
-            val data = inline?.optString("data").orEmpty()
-            if (data.isNotBlank()) return@runCatching data
+          val resultPayload =
+            runCatching {
+              val json = execute(request)
+              val parts =
+                json.optJSONArray("candidates")
+                  ?.optJSONObject(0)
+                  ?.optJSONObject("content")
+                  ?.optJSONArray("parts")
+
+              if (parts != null) {
+                for (i in 0 until parts.length()) {
+                  val inline =
+                    parts.optJSONObject(i)?.optJSONObject("inlineData")
+                      ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
+                  val data = inline?.optString("data").orEmpty()
+                  val mime =
+                    inline?.optString("mimeType").orEmpty().ifBlank {
+                      inline?.optString("mime_type").orEmpty().ifBlank { "image/png" }
+                    }
+                  if (data.isNotBlank()) {
+                    return@runCatching ImagePayload(base64Data = data, mimeType = mime)
+                  }
+                }
+              }
+              throw DirectApiException(
+                errorMessageFrom(json) ?: "Model $modelName returned text only without an image."
+              )
+            }
+
+          if (resultPayload.isSuccess) {
+            return@runCatching resultPayload.getOrThrow()
+          } else {
+            lastError = resultPayload.exceptionOrNull()?.message ?: lastError
           }
         }
-        throw DirectApiException("No native image returned by model.")
+        throw DirectApiException(lastError)
       }
     }
 
