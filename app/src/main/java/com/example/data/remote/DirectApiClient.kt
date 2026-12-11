@@ -91,16 +91,93 @@ object DirectApiClient {
 
         val encoded = URLEncoder.encode(finalImagePrompt, "UTF-8")
         val seed = (System.currentTimeMillis() % 100000).toInt()
-        val imageUrl =
-          "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&nologo=true"
+        val candidateUrls =
+          listOf(
+            "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&model=flux&nologo=true",
+            "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&model=turbo&nologo=true",
+            "https://image.pollinations.ai/prompt/$encoded?width=768&height=768&seed=$seed&nologo=true",
+          )
 
-        val request = Request.Builder().url(imageUrl).get().build()
-        client.newCall(request).execute().use { response ->
-          if (!response.isSuccessful) {
-            throw DirectApiException("Image server error: HTTP ${response.code}")
+        var lastError = "Image server unavailable"
+        for (url in candidateUrls) {
+          val request = Request.Builder().url(url).get().build()
+          val ok =
+            runCatching {
+              client.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                  true
+                } else {
+                  lastError = "HTTP ${response.code}"
+                  false
+                }
+              }
+            }.getOrDefault(false)
+          if (ok) return@runCatching url
+        }
+        throw DirectApiException("Image server error: $lastError")
+      }
+    }
+
+  suspend fun generateNativeGeminiImageBase64(
+    config: DirectApiConfig,
+    prompt: String,
+    referenceImage: ImagePayload? = null,
+  ): Result<String> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val base = config.baseUrl.trim().trimEnd('/')
+        val url =
+          "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
+
+        val partsArray = JSONArray()
+        if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
+          partsArray.put(
+            JSONObject().put(
+              "inline_data",
+              JSONObject()
+                .put("mime_type", referenceImage.mimeType)
+                .put("data", referenceImage.base64Data),
+            )
+          )
+        }
+        partsArray.put(JSONObject().put("text", prompt))
+
+        val body =
+          JSONObject()
+            .put(
+              "contents",
+              JSONArray().put(
+                JSONObject()
+                  .put("role", "user")
+                  .put("parts", partsArray)
+              ),
+            )
+            .put(
+              "generationConfig",
+              JSONObject().put(
+                "responseModalities",
+                JSONArray().put("TEXT").put("IMAGE"),
+              ),
+            )
+            .toString()
+
+        val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
+        val json = execute(request)
+        val parts =
+          json.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+
+        if (parts != null) {
+          for (i in 0 until parts.length()) {
+            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData")
+              ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
+            val data = inline?.optString("data").orEmpty()
+            if (data.isNotBlank()) return@runCatching data
           }
         }
-        imageUrl
+        throw DirectApiException("No native image returned by model.")
       }
     }
 
