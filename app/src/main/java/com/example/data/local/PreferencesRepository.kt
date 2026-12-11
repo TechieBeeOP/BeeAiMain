@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ApiProvider
 import com.example.model.ChatMode
@@ -41,10 +42,11 @@ class PreferencesRepository(private val context: Context) {
     val API_KEY = stringPreferencesKey("api_key")
     val API_MODEL = stringPreferencesKey("api_model")
     val API_BASE_URL = stringPreferencesKey("api_base_url")
+    val CUSTOM_SLOT_IDS = stringSetPreferencesKey("vault_custom_slot_ids")
 
-    fun providerKey(providerId: String) = stringPreferencesKey("vault_key_$providerId")
-    fun providerModel(providerId: String) = stringPreferencesKey("vault_model_$providerId")
-    fun providerBaseUrl(providerId: String) = stringPreferencesKey("vault_url_$providerId")
+    fun providerKey(slotId: String) = stringPreferencesKey("vault_key_$slotId")
+    fun providerModel(slotId: String) = stringPreferencesKey("vault_model_$slotId")
+    fun providerBaseUrl(slotId: String) = stringPreferencesKey("vault_url_$slotId")
   }
 
   val preferences: Flow<BeeAiPreferences> =
@@ -55,6 +57,8 @@ class PreferencesRepository(private val context: Context) {
       val legacyUrl = prefs[Keys.API_BASE_URL].orEmpty()
 
       val vaultMap = mutableMapOf<String, DirectApiConfig>()
+
+      // 1. Standard single-slot providers + legacy "custom" slot
       for (provider in ApiProvider.entries) {
         val k = prefs[Keys.providerKey(provider.id)].orEmpty()
         val m = prefs[Keys.providerModel(provider.id)].orEmpty()
@@ -66,6 +70,7 @@ class PreferencesRepository(private val context: Context) {
               apiKey = k,
               model = m,
               baseUrl = u.ifBlank { provider.defaultBaseUrl },
+              slotId = provider.id,
             )
         } else if (provider.id == legacyProviderId && legacyKey.isNotBlank() && legacyModel.isNotBlank()) {
           vaultMap[provider.id] =
@@ -74,6 +79,25 @@ class PreferencesRepository(private val context: Context) {
               apiKey = legacyKey,
               model = legacyModel,
               baseUrl = legacyUrl.ifBlank { provider.defaultBaseUrl },
+              slotId = provider.id,
+            )
+        }
+      }
+
+      // 2. Multiple custom slots (custom_12345...)
+      val customSlotIds = prefs[Keys.CUSTOM_SLOT_IDS].orEmpty()
+      for (slotId in customSlotIds) {
+        val k = prefs[Keys.providerKey(slotId)].orEmpty()
+        val m = prefs[Keys.providerModel(slotId)].orEmpty()
+        val u = prefs[Keys.providerBaseUrl(slotId)].orEmpty()
+        if (k.isNotBlank() && m.isNotBlank()) {
+          vaultMap[slotId] =
+            DirectApiConfig(
+              provider = ApiProvider.CUSTOM,
+              apiKey = k,
+              model = m,
+              baseUrl = u,
+              slotId = slotId,
             )
         }
       }
@@ -91,7 +115,7 @@ class PreferencesRepository(private val context: Context) {
             ?: Modality.AUTO,
         primaryModelId = prefs[Keys.PRIMARY_MODEL] ?: "max",
         secondaryModelId = prefs[Keys.SECONDARY_MODEL] ?: "gemini-3.8-flash-high",
-        apiProviderId = activeConfig?.provider?.id ?: legacyProviderId,
+        apiProviderId = activeConfig?.slotId ?: legacyProviderId,
         apiKey = activeConfig?.apiKey ?: legacyKey,
         apiModel = activeConfig?.model ?: legacyModel,
         apiBaseUrl = activeConfig?.baseUrl ?: legacyUrl,
@@ -118,29 +142,38 @@ class PreferencesRepository(private val context: Context) {
     }
   }
 
-  /** Saves or updates a single provider's API config in the multi-provider vault. */
-  suspend fun setApiConfig(providerId: String, apiKey: String, model: String, baseUrl: String) {
+  /** Saves or updates a single provider or custom slot in the multi-provider vault. */
+  suspend fun setApiConfig(slotId: String, apiKey: String, model: String, baseUrl: String) {
     context.dataStore.edit {
-      it[Keys.providerKey(providerId)] = apiKey
-      it[Keys.providerModel(providerId)] = model
-      it[Keys.providerBaseUrl(providerId)] = baseUrl
+      it[Keys.providerKey(slotId)] = apiKey
+      it[Keys.providerModel(slotId)] = model
+      it[Keys.providerBaseUrl(slotId)] = baseUrl
 
-      it[Keys.API_PROVIDER] = providerId
+      if (slotId.startsWith(ApiProvider.CUSTOM_SLOT_PREFIX)) {
+        val currentSlots = it[Keys.CUSTOM_SLOT_IDS].orEmpty()
+        it[Keys.CUSTOM_SLOT_IDS] = currentSlots + slotId
+      }
+
+      it[Keys.API_PROVIDER] = slotId
       it[Keys.API_KEY] = apiKey
       it[Keys.API_MODEL] = model
       it[Keys.API_BASE_URL] = baseUrl
     }
   }
 
-  /** Removes a specific provider's key from the vault (or clears legacy if blank). */
-  suspend fun removeProviderConfig(providerId: String) {
+  /** Removes a specific provider or custom slot from the vault. */
+  suspend fun removeProviderConfig(slotId: String) {
     context.dataStore.edit {
-      if (providerId.isNotBlank()) {
-        it.remove(Keys.providerKey(providerId))
-        it.remove(Keys.providerModel(providerId))
-        it.remove(Keys.providerBaseUrl(providerId))
+      if (slotId.isNotBlank()) {
+        it.remove(Keys.providerKey(slotId))
+        it.remove(Keys.providerModel(slotId))
+        it.remove(Keys.providerBaseUrl(slotId))
+        if (slotId.startsWith(ApiProvider.CUSTOM_SLOT_PREFIX)) {
+          val currentSlots = it[Keys.CUSTOM_SLOT_IDS].orEmpty()
+          it[Keys.CUSTOM_SLOT_IDS] = currentSlots - slotId
+        }
       }
-      if (it[Keys.API_PROVIDER] == providerId || providerId.isBlank()) {
+      if (it[Keys.API_PROVIDER] == slotId || slotId.isBlank()) {
         it.remove(Keys.API_PROVIDER)
         it.remove(Keys.API_KEY)
         it.remove(Keys.API_MODEL)
@@ -156,6 +189,13 @@ class PreferencesRepository(private val context: Context) {
         it.remove(Keys.providerModel(provider.id))
         it.remove(Keys.providerBaseUrl(provider.id))
       }
+      val customSlots = it[Keys.CUSTOM_SLOT_IDS].orEmpty()
+      for (slotId in customSlots) {
+        it.remove(Keys.providerKey(slotId))
+        it.remove(Keys.providerModel(slotId))
+        it.remove(Keys.providerBaseUrl(slotId))
+      }
+      it.remove(Keys.CUSTOM_SLOT_IDS)
       it.remove(Keys.API_PROVIDER)
       it.remove(Keys.API_KEY)
       it.remove(Keys.API_MODEL)
