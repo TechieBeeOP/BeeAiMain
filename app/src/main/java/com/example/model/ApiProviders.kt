@@ -49,7 +49,7 @@ enum class ApiProvider(
     defaultModel = "openai/gpt-4o-mini",
     defaultBaseUrl = "https://openrouter.ai/api",
     style = ApiStyle.OPENAI,
-    brand = ModelBrand.OPENAI,
+    brand = ModelBrand.CUSTOM_GENERIC,
   ),
   CUSTOM(
     id = "custom",
@@ -57,7 +57,7 @@ enum class ApiProvider(
     defaultModel = "",
     defaultBaseUrl = "",
     style = ApiStyle.OPENAI,
-    brand = ModelBrand.OPENAI,
+    brand = ModelBrand.CUSTOM_GENERIC,
   ),
   ;
 
@@ -110,11 +110,20 @@ object DirectApiCatalog {
       } else {
         setOf(ModelFilterTab.TEXT, ModelFilterTab.CODE, ModelFilterTab.WEB)
       }
+
+    val inferred = AiModelCatalog.inferBrandForId(config.model)
+    val resolvedBrand =
+      if (inferred != ModelBrand.CUSTOM_GENERIC) {
+        inferred
+      } else {
+        config.provider.brand
+      }
+
     return AiModel(
       id = modelIdFor(config.slotId, config.model),
       name = config.model,
       provider = config.provider.label,
-      brand = config.provider.brand,
+      brand = resolvedBrand,
       filterTabs = tabs,
       capabilities = emptySet(),
       eloScore = 1500,
