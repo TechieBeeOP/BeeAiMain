@@ -113,16 +113,16 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
   }
 
   val photoPickerLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-      if (uri != null) {
-        viewModel.attachUri(uri, defaultName = "Selected Photo")
+    rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+      if (uris.isNotEmpty()) {
+        viewModel.attachUris(uris)
       }
     }
 
   val filePickerLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-      if (uri != null) {
-        viewModel.attachUri(uri, defaultName = "Document")
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+      if (uris.isNotEmpty()) {
+        viewModel.attachUris(uris)
       }
     }
 
@@ -199,6 +199,7 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
               FloatingInputCard(
                 promptText = uiState.promptText,
                 pendingAttachment = uiState.pendingAttachment,
+                pendingAttachments = uiState.pendingAttachments,
                 modality = uiState.modality,
                 modelPillLabel = uiState.currentModelPillLabel,
                 primaryModelBrand = uiState.primaryModel.brand,
@@ -210,6 +211,7 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
                 onPromptChange = { viewModel.updatePromptText(it) },
                 onMentionSelect = { viewModel.insertMentionModel(it) },
                 onClearAttachment = { viewModel.clearAttachment() },
+                onRemoveAttachment = { viewModel.removeAttachment(it) },
                 onOpenAttachSheet = { viewModel.setAttachSheetOpen(true) },
                 onCameraShortcut = requestAndLaunchCamera,
                 onVoiceClick = toggleVoice,
