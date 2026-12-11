@@ -9,7 +9,7 @@ enum class ApiStyle {
 
 /**
  * Providers a user can add with their own API key.
- * CUSTOM covers any OpenAI-compatible endpoint (Groq, DeepSeek, Together, local servers, ...).
+ * CUSTOM covers any OpenAI-compatible endpoint (Groq, DeepSeek, Together, AgentRouter, local servers, ...).
  */
 enum class ApiProvider(
   val id: String,
@@ -62,7 +62,19 @@ enum class ApiProvider(
   ;
 
   companion object {
-    fun fromId(id: String?): ApiProvider? = entries.firstOrNull { it.id == id }
+    const val CUSTOM_SLOT_PREFIX = "custom_"
+
+    fun isCustomSlot(slotId: String?): Boolean =
+      slotId == CUSTOM.id || (slotId?.startsWith(CUSTOM_SLOT_PREFIX) == true)
+
+    fun newCustomSlotId(): String = "$CUSTOM_SLOT_PREFIX${System.currentTimeMillis()}"
+
+    fun fromId(id: String?): ApiProvider? =
+      when {
+        id == null -> null
+        isCustomSlot(id) -> CUSTOM
+        else -> entries.firstOrNull { it.id == id }
+      }
   }
 }
 
@@ -73,6 +85,7 @@ data class DirectApiConfig(
   val apiKey: String,
   val model: String,
   val baseUrl: String,
+  val slotId: String = provider.id,
 ) {
   val isUsable: Boolean
     get() = apiKey.isNotBlank() && model.isNotBlank() && baseUrl.isNotBlank()
@@ -87,8 +100,8 @@ object DirectApiCatalog {
     return rest.substringBefore(':', missingDelimiterValue = "").ifBlank { null }
   }
 
-  fun modelIdFor(providerId: String, model: String): String =
-    DIRECT_API_PREFIX + providerId + ":" + model
+  fun modelIdFor(slotId: String, model: String): String =
+    DIRECT_API_PREFIX + slotId + ":" + model
 
   fun toAiModel(config: DirectApiConfig): AiModel {
     val tabs =
@@ -98,7 +111,7 @@ object DirectApiCatalog {
         setOf(ModelFilterTab.TEXT, ModelFilterTab.CODE, ModelFilterTab.WEB)
       }
     return AiModel(
-      id = modelIdFor(config.provider.id, config.model),
+      id = modelIdFor(config.slotId, config.model),
       name = config.model,
       provider = config.provider.label,
       brand = config.provider.brand,
