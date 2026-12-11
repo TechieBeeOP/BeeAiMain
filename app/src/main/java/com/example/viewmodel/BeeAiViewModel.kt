@@ -331,4 +331,390 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       chatRepo.deleteConversation(conversationId)
       if (activeConversationId.value == conversationId) {
-        activeConversation
+        activeConversationId.value = null
+      }
+    }
+  }
+
+  fun attachUri(uri: Uri, defaultName: String = "Attachment") {
+    viewModelScope.launch {
+      val item = AttachmentHelper.readAttachment(getApplication(), uri, defaultName)
+      val updated = (draftState.value.pendingAttachments + item).distinctBy { it.uriString }
+      draftState.value =
+        draftState.value.copy(
+          pendingAttachments = updated,
+          isAttachSheetOpen = false,
+        )
+    }
+  }
+
+  fun attachUris(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    viewModelScope.launch {
+      val loaded =
+        uris.mapIndexed { idx, uri ->
+          AttachmentHelper.readAttachment(getApplication(), uri, "Attachment_${idx + 1}")
+        }
+      val updated = (draftState.value.pendingAttachments + loaded).distinctBy { it.uriString }
+      draftState.value =
+        draftState.value.copy(
+          pendingAttachments = updated,
+          isAttachSheetOpen = false,
+        )
+    }
+  }
+
+  fun removeAttachment(uriString: String) {
+    draftState.value =
+      draftState.value.copy(
+        pendingAttachments = draftState.value.pendingAttachments.filterNot { it.uriString == uriString }
+      )
+  }
+
+  fun clearAttachment() {
+    draftState.value = draftState.value.copy(pendingAttachments = emptyList())
+  }
+
+  fun startVoiceListening() {
+    tts?.stop()
+    draftState.value = draftState.value.copy(isListeningVoice = true)
+    voiceHelper.startListening()
+  }
+
+  fun stopVoiceListening() {
+    voiceHelper.stopListening()
+    draftState.value = draftState.value.copy(isListeningVoice = false, voiceRmsAmplitude = 0f)
+  }
+
+  fun sendPrompt() {
+    val state = uiState.value
+    val prompt = state.promptText.trim()
+    val attachments = state.pendingAttachments
+    if (prompt.isEmpty() && attachments.isEmpty()) return
+
+    val finalPrompt =
+      prompt.ifEmpty {
+        if (attachments.size == 1) {
+          "Analyze attached ${attachments.first().displayName}"
+        } else {
+          "Analyze attached ${attachments.size} files: ${attachments.joinToString(", ") { it.displayName }}"
+        }
+      }
+    val combinedNames = attachments.joinToString(", ") { it.displayName }
+    val firstAttachment = attachments.firstOrNull()
+
+    val convId = state.activeConversationId ?: UUID.randomUUID().toString()
+    val existingTitle = state.conversations.firstOrNull { it.id == convId }?.title
+    val conversationTitle = existingTitle ?: finalPrompt
+    activeConversationId.value = convId
+
+    val turnGroupId = UUID.randomUUID().toString()
+    val userMsgId = UUID.randomUUID().toString()
+    val msgAId = UUID.randomUUID().toString()
+
+    activeMessageAId = msgAId
+    resetTurnFlags()
+
+    val modelForTurn = state.primaryModel
+    val shouldSpeakReply = speakNextReply
+    speakNextReply = false
+
+    draftState.value =
+      draftState.value.copy(
+        promptText = "",
+        pendingAttachments = emptyList(),
+        mentionQuery = null,
+        isStreaming = true,
+        isViewMoreExpanded = false,
+      )
+
+    viewModelScope.launch {
+      chatRepo.saveConversation(
+        id = convId,
+        title = conversationTitle,
+        chatMode = ChatMode.DIRECT,
+        modality = state.modality,
+        primaryModelId = modelForTurn.id,
+        secondaryModelId = state.secondaryModelId,
+      )
+      chatRepo.insertMessage(
+        id = userMsgId,
+        conversationId = convId,
+        turnGroupId = turnGroupId,
+        role = MessageRole.USER,
+        modelId = "user",
+        content = finalPrompt,
+        attachmentUri = firstAttachment?.uriString.orEmpty(),
+        attachmentName = combinedNames,
+      )
+
+      val routed =
+        if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
+          AiModelCatalog.resolveMaxRouteTarget(state.modality, finalPrompt)
+        } else {
+          modelForTurn
+        }
+      chatRepo.insertMessage(
+        id = msgAId,
+        conversationId = convId,
+        turnGroupId = turnGroupId,
+        role = MessageRole.ASSISTANT_A,
+        modelId = routed.id,
+        revealedModelName =
+          if (state.modality == Modality.IMAGE) {
+            "Bee Ai Image (Free)"
+          } else if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
+            "Max → ${routed.name}"
+          } else {
+            modelForTurn.name
+          },
+        content = "",
+        isStreaming = true,
+      )
+
+      if (state.modality == Modality.IMAGE) {
+        runFreeImageTurn(msgAId, finalPrompt)
+      } else {
+        val imagePayload = firstAttachment?.let { readImagePayload(it.uriString) }
+        runDirectApiTurn(state, msgAId, finalPrompt, imagePayload, shouldSpeakReply)
+      }
+    }
+  }
+
+  private suspend fun readImagePayload(uriString: String): ImagePayload? =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val uri = Uri.parse(uriString)
+        val resolver = getApplication<Application>().contentResolver
+        val mime = resolver.getType(uri) ?: "image/jpeg"
+        if (!mime.startsWith("image/")) return@runCatching null
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
+        val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        ImagePayload(base64Data = base64, mimeType = mime)
+      }.getOrNull()
+    }
+
+  private suspend fun runFreeImageTurn(messageId: String, prompt: String) {
+    DirectApiClient.generateFreeImageUrl(prompt).fold(
+      onSuccess = { imageUrl ->
+        chatRepo.updateStreamingMessage(
+          id = messageId,
+          content = "Generated image for: $prompt",
+          mediaUrl = imageUrl,
+          mediaType = "image",
+          isStreaming = false,
+        )
+        draftState.value = draftState.value.copy(isStreaming = false)
+      },
+      onFailure = { error ->
+        val reason = error.message ?: "Image generation failed"
+        chatRepo.updateStreamingMessage(
+          id = messageId,
+          content = "Image error: $reason",
+          mediaUrl = "",
+          mediaType = "",
+          isStreaming = false,
+        )
+        draftState.value =
+          draftState.value.copy(isStreaming = false, snackbarMessage = "Image error: $reason")
+      },
+    )
+  }
+
+  private suspend fun runDirectApiTurn(
+    state: BeeAiUiState,
+    messageId: String,
+    prompt: String,
+    imagePayload: ImagePayload?,
+    shouldSpeakReply: Boolean,
+  ) {
+    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
+    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
+    DirectApiClient.complete(config, prompt, imagePayload).fold(
+      onSuccess = { reply ->
+        val cleanReply = reply.ifBlank { "(The provider returned an empty reply.)" }
+        chatRepo.updateStreamingMessage(
+          id = messageId,
+          content = cleanReply,
+          mediaUrl = "",
+          mediaType = "",
+          isStreaming = false,
+        )
+        draftState.value = draftState.value.copy(isStreaming = false)
+        if (shouldSpeakReply && isTtsReady) {
+          tts?.speak(cleanReply.take(500), TextToSpeech.QUEUE_FLUSH, null, "bee_reply")
+        }
+      },
+      onFailure = { error ->
+        val reason = error.message ?: "Unknown error"
+        chatRepo.updateStreamingMessage(
+          id = messageId,
+          content = "API error: $reason",
+          mediaUrl = "",
+          mediaType = "",
+          isStreaming = false,
+        )
+        draftState.value =
+          draftState.value.copy(isStreaming = false, snackbarMessage = "API error: $reason")
+      },
+    )
+  }
+
+  fun stopStreaming() {
+    tts?.stop()
+    draftState.value = draftState.value.copy(isStreaming = false)
+    viewModelScope.launch {
+      val id = activeMessageAId ?: return@launch
+      val existing = uiState.value.messages.firstOrNull { it.id == id } ?: return@launch
+      chatRepo.updateStreamingMessage(
+        id = id,
+        content = existing.content,
+        mediaUrl = existing.mediaUrl,
+        mediaType = existing.mediaType,
+        isStreaming = false,
+      )
+    }
+  }
+
+  private fun resetTurnFlags() {
+    lastMediaA = ""
+    doneA = false
+  }
+
+  fun saveGeneratedMedia(mediaPathOrUrl: String) {
+    viewModelScope.launch {
+      val result = AttachmentHelper.saveMediaToGallery(getApplication(), mediaPathOrUrl)
+      draftState.value =
+        draftState.value.copy(
+          snackbarMessage =
+            result.fold(
+              onSuccess = { it },
+              onFailure = { "Could not save media: ${it.message}" },
+            )
+        )
+    }
+  }
+
+  fun setAttachSheetOpen(open: Boolean) {
+    draftState.value = draftState.value.copy(isAttachSheetOpen = open)
+  }
+
+  fun setModalityMenuOpen(open: Boolean) {
+    draftState.value = draftState.value.copy(isModalityMenuOpen = open)
+  }
+
+  fun setModelSheetOpen(open: Boolean) {
+    draftState.value = draftState.value.copy(isModelSheetOpen = open)
+  }
+
+  fun setModelFilterTab(tab: ModelFilterTab) {
+    draftState.value = draftState.value.copy(modelFilterTab = tab)
+  }
+
+  fun setModelSearchQuery(query: String) {
+    draftState.value = draftState.value.copy(modelSearchQuery = query)
+  }
+
+  fun setSettingsOpen(open: Boolean) {
+    draftState.value = draftState.value.copy(isSettingsOpen = open)
+  }
+
+  fun setApiKeyDialogOpen(open: Boolean) {
+    draftState.value = draftState.value.copy(isApiKeyOpen = open)
+  }
+
+  fun saveApiConfig(providerId: String, apiKey: String, model: String, baseUrl: String) {
+    val provider = ApiProvider.fromId(providerId) ?: ApiProvider.GEMINI
+    val cleanKey = apiKey.trim()
+    val cleanModel = model.trim()
+    val cleanBase = baseUrl.trim().ifBlank { provider.defaultBaseUrl }
+    if (cleanKey.isEmpty()) {
+      clearApiConfig()
+      return
+    }
+    if (cleanModel.isEmpty()) {
+      draftState.value =
+        draftState.value.copy(snackbarMessage = "Enter a model name for ${provider.label}.")
+      return
+    }
+    viewModelScope.launch {
+      prefsRepo.setApiConfig(provider.id, cleanKey, cleanModel, cleanBase)
+      prefsRepo.setSelectedModels(
+        DirectApiCatalog.modelIdFor(provider.id, cleanModel),
+        uiState.value.secondaryModelId,
+      )
+      draftState.value =
+        draftState.value.copy(
+          isApiKeyOpen = false,
+          snackbarMessage = "Using ${provider.label} with your key",
+        )
+    }
+  }
+
+  fun clearApiConfig() {
+    viewModelScope.launch {
+      prefsRepo.clearApiConfig()
+      prefsRepo.setSelectedModels(AiModelCatalog.MAX_ROUTER_ID, uiState.value.secondaryModelId)
+      draftState.value =
+        draftState.value.copy(isApiKeyOpen = false, snackbarMessage = "API key removed")
+    }
+  }
+
+  fun setIconPreviewOpen(open: Boolean) {
+    draftState.value = draftState.value.copy(isIconPreviewOpen = open)
+  }
+
+  fun setZoomedMediaUrl(url: String?) {
+    draftState.value = draftState.value.copy(zoomedMediaUrl = url)
+  }
+
+  fun setPreviewHtmlCode(html: String?) {
+    draftState.value = draftState.value.copy(previewHtmlCode = html)
+  }
+
+  fun showMessage(msg: String) {
+    draftState.value = draftState.value.copy(snackbarMessage = msg)
+  }
+
+  fun clearSnackbar() {
+    draftState.value = draftState.value.copy(snackbarMessage = null)
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    voiceHelper.stopListening()
+    tts?.stop()
+    tts?.shutdown()
+  }
+}
+
+enum class QuickActionType {
+  BUILD_WEBSITE,
+  GENERATE_IMAGES,
+  SEARCH_WEB,
+  VIDEO,
+  CODING,
+  HARD_PROMPTS,
+  CUSTOM_API,
+}
+
+private data class DraftOverlayState(
+  val promptText: String = "",
+  val pendingAttachments: List<AttachmentItem> = emptyList(),
+  val isListeningVoice: Boolean = false,
+  val voiceRmsAmplitude: Float = 0f,
+  val isStreaming: Boolean = false,
+  val isViewMoreExpanded: Boolean = false,
+  val mentionQuery: String? = null,
+  val modelFilterTab: ModelFilterTab = ModelFilterTab.TEXT,
+  val modelSearchQuery: String = "",
+  val isAttachSheetOpen: Boolean = false,
+  val isModalityMenuOpen: Boolean = false,
+  val isModelSheetOpen: Boolean = false,
+  val isSettingsOpen: Boolean = false,
+  val isApiKeyOpen: Boolean = false,
+  val isIconPreviewOpen: Boolean = false,
+  val zoomedMediaUrl: String? = null,
+  val previewHtmlCode: String? = null,
+  val snackbarMessage: String? = null,
+)
