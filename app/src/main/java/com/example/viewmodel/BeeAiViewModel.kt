@@ -11,6 +11,7 @@ import com.example.data.local.BeeAiPreferences
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.PreferencesRepository
+import com.example.data.remote.AudioPayload
 import com.example.data.remote.DirectApiClient
 import com.example.data.remote.ImagePayload
 import com.example.data.repository.ChatRepository
@@ -132,6 +133,9 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       onError = { err -> draftState.value = draftState.value.copy(snackbarMessage = err) },
       onFinished = {
         draftState.value = draftState.value.copy(isListeningVoice = false, voiceRmsAmplitude = 0f)
+      },
+      onAudioRecorded = { base64Audio, mimeType ->
+        sendVoiceAudioPrompt(AudioPayload(base64Audio, mimeType))
       },
     )
 
@@ -307,6 +311,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   fun startNewChat() {
     tts?.stop()
+    voiceHelper.cancelRecording()
     activeConversationId.value = null
     activeMessageAId = null
     resetTurnFlags()
@@ -314,6 +319,8 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       draftState.value.copy(
         promptText = "",
         pendingAttachments = emptyList(),
+        isListeningVoice = false,
+        voiceRmsAmplitude = 0f,
         isStreaming = false,
         mentionQuery = null,
       )
@@ -321,10 +328,17 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   fun openConversation(conversationId: String) {
     tts?.stop()
+    voiceHelper.cancelRecording()
     activeConversationId.value = conversationId
     activeMessageAId = null
     resetTurnFlags()
-    draftState.value = draftState.value.copy(isStreaming = false, mentionQuery = null)
+    draftState.value =
+      draftState.value.copy(
+        isListeningVoice = false,
+        voiceRmsAmplitude = 0f,
+        isStreaming = false,
+        mentionQuery = null,
+      )
   }
 
   fun deleteConversation(conversationId: String) {
@@ -384,6 +398,71 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   fun stopVoiceListening() {
     voiceHelper.stopListening()
     draftState.value = draftState.value.copy(isListeningVoice = false, voiceRmsAmplitude = 0f)
+  }
+
+  private fun sendVoiceAudioPrompt(audioPayload: AudioPayload) {
+    val state = uiState.value
+    val convId = state.activeConversationId ?: UUID.randomUUID().toString()
+    val existingTitle = state.conversations.firstOrNull { it.id == convId }?.title
+    val conversationTitle = existingTitle ?: "Voice Conversation"
+    activeConversationId.value = convId
+
+    val turnGroupId = UUID.randomUUID().toString()
+    val userMsgId = UUID.randomUUID().toString()
+    val msgAId = UUID.randomUUID().toString()
+
+    activeMessageAId = msgAId
+    resetTurnFlags()
+
+    val modelForTurn = state.primaryModel
+    draftState.value =
+      draftState.value.copy(
+        promptText = "",
+        pendingAttachments = emptyList(),
+        mentionQuery = null,
+        isStreaming = true,
+        isViewMoreExpanded = false,
+      )
+
+    viewModelScope.launch {
+      chatRepo.saveConversation(
+        id = convId,
+        title = conversationTitle,
+        chatMode = ChatMode.DIRECT,
+        modality = state.modality,
+        primaryModelId = modelForTurn.id,
+        secondaryModelId = state.secondaryModelId,
+      )
+      chatRepo.insertMessage(
+        id = userMsgId,
+        conversationId = convId,
+        turnGroupId = turnGroupId,
+        role = MessageRole.USER,
+        modelId = "user",
+        content = "🎤 Voice Message",
+      )
+      chatRepo.insertMessage(
+        id = msgAId,
+        conversationId = convId,
+        turnGroupId = turnGroupId,
+        role = MessageRole.ASSISTANT_A,
+        modelId = modelForTurn.id,
+        revealedModelName = modelForTurn.name,
+        content = "",
+        isStreaming = true,
+      )
+
+      val voicePrompt =
+        "Listen carefully to this voice message and respond directly, naturally, and helpfully in the same language the user spoke (e.g., Bengali if spoken in Bengali)."
+      runDirectApiTurn(
+        state = state,
+        messageId = msgAId,
+        prompt = voicePrompt,
+        imagePayload = null,
+        audioPayload = audioPayload,
+        shouldSpeakReply = true,
+      )
+    }
   }
 
   fun sendPrompt() {
@@ -476,7 +555,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       if (state.modality == Modality.IMAGE) {
         runFreeImageTurn(state, msgAId, finalPrompt, imagePayload)
       } else {
-        runDirectApiTurn(state, msgAId, finalPrompt, imagePayload, shouldSpeakReply)
+        runDirectApiTurn(state, msgAId, finalPrompt, imagePayload, null, shouldSpeakReply)
       }
     }
   }
@@ -544,11 +623,12 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     messageId: String,
     prompt: String,
     imagePayload: ImagePayload?,
+    audioPayload: AudioPayload?,
     shouldSpeakReply: Boolean,
   ) {
     val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
     val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
-    DirectApiClient.complete(config, prompt, imagePayload).fold(
+    DirectApiClient.complete(config, prompt, imagePayload, audioPayload).fold(
       onSuccess = { reply ->
         val cleanReply = reply.ifBlank { "(The provider returned an empty reply.)" }
         chatRepo.updateStreamingMessage(
@@ -700,7 +780,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   override fun onCleared() {
     super.onCleared()
-    voiceHelper.stopListening()
+    voiceHelper.cancelRecording()
     tts?.stop()
     tts?.shutdown()
   }
