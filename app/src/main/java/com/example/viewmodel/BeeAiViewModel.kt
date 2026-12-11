@@ -535,7 +535,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
       val displayLabel =
         if (state.modality == Modality.IMAGE) {
-          "Gemini Image"
+          "Flux-1-Schnell"
         } else if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID && activeConfig.isUsable) {
           "BeeMax → ${activeConfig.model}"
         } else {
@@ -555,7 +555,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
       val imagePayloads = attachments.mapNotNull { readImagePayload(it.uriString) }
       if (state.modality == Modality.IMAGE) {
-        runGeminiImageTurn(state, msgAId, finalPrompt, imagePayloads)
+        runCloudflareImageTurn(state, msgAId, finalPrompt, imagePayloads)
       } else {
         runDirectApiTurn(activeConfig, msgAId, finalPrompt, imagePayloads, null, shouldSpeakReply)
       }
@@ -579,22 +579,72 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     withContext(Dispatchers.IO) {
       runCatching {
         val bytes = Base64.decode(payload.base64Data, Base64.DEFAULT)
-        val ext = if (payload.mimeType.contains("jpeg") || payload.mimeType.contains("jpg")) "jpg" else "png"
+        val ext =
+          if (payload.mimeType.contains("jpeg") || payload.mimeType.contains("jpg")) "jpg"
+          else "png"
         val dir = File(getApplication<Application>().filesDir, "generated_images").apply { mkdirs() }
-        val file = File(dir, "gemini_${System.currentTimeMillis()}.$ext")
+        val file = File(dir, "flux_${System.currentTimeMillis()}.$ext")
         file.writeBytes(bytes)
         file.absolutePath
       }.getOrNull()
     }
 
-  private suspend fun runGeminiImageTurn(
+  private suspend fun runCloudflareImageTurn(
     state: BeeAiUiState,
     messageId: String,
     prompt: String,
     referenceImages: List<ImagePayload>,
   ) {
-    val config = resolveGeminiConfigForState(state)
+    DirectApiClient.generateCloudflareFluxImage(prompt = prompt).fold(
+      onSuccess = { generatedPayload ->
+        val localPath = saveBase64ImageToCache(generatedPayload).orEmpty()
+        if (localPath.isBlank()) {
+          chatRepo.updateStreamingMessage(
+            id = messageId,
+            content = "Could not save generated Cloudflare image.",
+            mediaUrl = "",
+            mediaType = "",
+            isStreaming = false,
+          )
+          draftState.value = draftState.value.copy(isStreaming = false)
+        } else {
+          chatRepo.updateStreamingMessage(
+            id = messageId,
+            content = "Generated image with Flux-1-Schnell for: $prompt",
+            mediaUrl = localPath,
+            mediaType = "image",
+            isStreaming = false,
+          )
+          draftState.value = draftState.value.copy(isStreaming = false)
+        }
+      },
+      onFailure = { cfError ->
+        val geminiConfig = resolveGeminiConfigForState(state)
+        if (geminiConfig.apiKey.isNotBlank()) {
+          runGeminiImageTurn(geminiConfig, messageId, prompt, referenceImages, cfError.message)
+        } else {
+          val reason = cfError.message ?: "Cloudflare image generation failed"
+          chatRepo.updateStreamingMessage(
+            id = messageId,
+            content = "Cloudflare Image error: $reason",
+            mediaUrl = "",
+            mediaType = "",
+            isStreaming = false,
+          )
+          draftState.value =
+            draftState.value.copy(isStreaming = false, snackbarMessage = "Image error: $reason")
+        }
+      },
+    )
+  }
 
+  private suspend fun runGeminiImageTurn(
+    config: DirectApiConfig,
+    messageId: String,
+    prompt: String,
+    referenceImages: List<ImagePayload>,
+    cloudflareFallbackReason: String? = null,
+  ) {
     DirectApiClient.generateGeminiNativeImage(
       config = config,
       prompt = prompt,
@@ -628,16 +678,21 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         draftState.value = draftState.value.copy(isStreaming = false)
       },
       onFailure = { error ->
-        val reason = error.message ?: "Gemini image generation failed"
+        val reason =
+          if (!cloudflareFallbackReason.isNullOrBlank()) {
+            "$cloudflareFallbackReason | Gemini fallback: ${error.message ?: "failed"}"
+          } else {
+            error.message ?: "Gemini image generation failed"
+          }
         chatRepo.updateStreamingMessage(
           id = messageId,
-          content = "Gemini Image error: $reason",
+          content = "Image error: $reason",
           mediaUrl = "",
           mediaType = "",
           isStreaming = false,
         )
         draftState.value =
-          draftState.value.copy(isStreaming = false, snackbarMessage = "Gemini Image: $reason")
+          draftState.value.copy(isStreaming = false, snackbarMessage = "Image error: $reason")
       },
     )
   }
