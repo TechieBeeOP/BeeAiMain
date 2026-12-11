@@ -448,7 +448,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       val transcribePrompt =
         "Transcribe this audio accurately into text in the exact language spoken (e.g., Bengali script if spoken in Bengali, English if spoken in English). Output ONLY the transcribed words without any quotes, labels, or extra explanation."
 
-      DirectApiClient.complete(config, transcribePrompt, null, audioPayload).fold(
+      DirectApiClient.complete(config, transcribePrompt, emptyList(), audioPayload).fold(
         onSuccess = { transcript ->
           val cleanText = transcript.trim()
           if (cleanText.isNotBlank()) {
@@ -553,11 +553,11 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         isStreaming = true,
       )
 
-      val imagePayload = firstAttachment?.let { readImagePayload(it.uriString) }
+      val imagePayloads = attachments.mapNotNull { readImagePayload(it.uriString) }
       if (state.modality == Modality.IMAGE) {
-        runGeminiImageTurn(state, msgAId, finalPrompt, imagePayload)
+        runGeminiImageTurn(state, msgAId, finalPrompt, imagePayloads)
       } else {
-        runDirectApiTurn(activeConfig, msgAId, finalPrompt, imagePayload, null, shouldSpeakReply)
+        runDirectApiTurn(activeConfig, msgAId, finalPrompt, imagePayloads, null, shouldSpeakReply)
       }
     }
   }
@@ -591,14 +591,14 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     state: BeeAiUiState,
     messageId: String,
     prompt: String,
-    referenceImage: ImagePayload?,
+    referenceImages: List<ImagePayload>,
   ) {
     val config = resolveGeminiConfigForState(state)
 
     DirectApiClient.generateGeminiNativeImage(
       config = config,
       prompt = prompt,
-      referenceImage = referenceImage,
+      referenceImages = referenceImages,
     ).fold(
       onSuccess = { generatedPayload ->
         val localPath = saveBase64ImageToCache(generatedPayload).orEmpty()
@@ -612,7 +612,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
           )
         } else {
           val caption =
-            if (referenceImage != null) {
+            if (referenceImages.isNotEmpty()) {
               "Edited image with Gemini for: $prompt"
             } else {
               "Generated image with Gemini for: $prompt"
@@ -646,11 +646,11 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     config: DirectApiConfig,
     messageId: String,
     prompt: String,
-    imagePayload: ImagePayload?,
+    imagePayloads: List<ImagePayload>,
     audioPayload: AudioPayload?,
     shouldSpeakReply: Boolean,
   ) {
-    DirectApiClient.complete(config, prompt, imagePayload, audioPayload).fold(
+    DirectApiClient.complete(config, prompt, imagePayloads, audioPayload).fold(
       onSuccess = { reply ->
         val cleanReply = reply.ifBlank { "(The provider returned an empty reply.)" }
         chatRepo.updateStreamingMessage(
