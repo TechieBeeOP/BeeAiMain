@@ -1,3 +1,4 @@
+
 name: Build BeeAi APK
 
 on:
@@ -9,6 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -20,33 +22,38 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Ensure persistent debug.keystore
+      - name: Verify debug keystore
         run: |
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add -f debug.keystore
-            git commit -m "Add persistent debug.keystore"
-            git push
+            echo "ERROR: debug.keystore is missing!"
+            exit 1
           fi
 
-      - name: Setup Gradle
+          keytool -list \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey
+
+      - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: gradle --no-daemon assembleDebug --stacktrace
 
       - name: Rename APK with version
-        run: cp app/build/outputs/apk/debug/app-debug.apk "BeeAi-v1.0.${{ github.run_number }}.apk"
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk \
+          "BeeAi-v1.0.${{ github.run_number }}.apk"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeeAi-v1.0.${{ github.run_number }}
+          path: BeeAi-v1.0.${{ github.run_number }}.apk
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -54,4 +61,6 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: BeeAi v1.0.${{ github.run_number }}
           files: BeeAi-v1.0.${{ github.run_number }}.apk
+          overwrite_files: true
+          fail_on_unmatched_files: true
           make_latest: true
