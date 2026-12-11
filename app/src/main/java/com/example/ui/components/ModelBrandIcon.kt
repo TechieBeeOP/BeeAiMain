@@ -36,6 +36,7 @@ fun ModelBrandIcon(
   brand: ModelBrand,
   modifier: Modifier = Modifier,
   size: Dp = 24.dp,
+  fallbackLabel: String = "",
 ) {
   val shape = RoundedCornerShape(size * 0.28f)
   val containerColor =
@@ -47,17 +48,19 @@ fun ModelBrandIcon(
       ModelBrand.GROK -> Color(0xFF111827)
       ModelBrand.KIMI -> Color(0xFF171717)
       ModelBrand.ANTHROPIC -> Color(0xFFF5EFE6)
+      ModelBrand.CUSTOM_GENERIC -> Color(0xFF4F46E5)
       else -> Color.White
     }
 
   val borderColor =
     when (brand) {
       ModelBrand.MAX -> Color(0x55FACC15)
+      ModelBrand.CUSTOM_GENERIC,
       ModelBrand.GLM,
       ModelBrand.MIMO,
       ModelBrand.MAI,
       ModelBrand.GROK,
-      ModelBrand.KIMI -> Color(0x26FFFFFF)
+      ModelBrand.KIMI -> Color(0x33FFFFFF)
       else -> Color(0x226366F1)
     }
 
@@ -70,6 +73,22 @@ fun ModelBrandIcon(
     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
       when (brand) {
         ModelBrand.MAX -> BeeMaxEmblem(Modifier.fillMaxSize().padding(size * 0.14f))
+        ModelBrand.CUSTOM_GENERIC -> {
+          val clean = fallbackLabel.substringAfterLast('/').trim()
+          val initials =
+            clean
+              .filter { it.isLetterOrDigit() }
+              .take(2)
+              .uppercase()
+              .ifEmpty { "AI" }
+          Text(
+            text = initials,
+            color = Color.White,
+            fontSize = (size.value * 0.42f).sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = (-0.4).sp,
+          )
+        }
         ModelBrand.GLM ->
           Text(
             text = "Z",
