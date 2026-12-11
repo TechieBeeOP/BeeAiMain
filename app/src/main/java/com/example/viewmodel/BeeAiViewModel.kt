@@ -28,6 +28,7 @@ import com.example.model.Modality
 import com.example.model.ModelFilterTab
 import com.example.utils.AttachmentHelper
 import com.example.utils.VoiceRecognizerHelper
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +100,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   private var lastMediaA = ""
   private var doneA = false
   private var speakNextReply = false
+  private var voiceBaseText = ""
 
   private var tts: TextToSpeech? = null
   private var isTtsReady = false
@@ -121,13 +123,15 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   private val voiceHelper =
     VoiceRecognizerHelper(
       context = application,
-      onPartial = { partial -> updatePromptText(partial) },
+      onPartial = { partial ->
+        val combined =
+          if (voiceBaseText.isEmpty()) partial else "$voiceBaseText $partial"
+        updatePromptText(combined)
+      },
       onFinal = { finalText ->
-        updatePromptText(finalText)
-        if (finalText.isNotBlank()) {
-          speakNextReply = true
-          sendPrompt()
-        }
+        val combined =
+          if (voiceBaseText.isEmpty()) finalText else "$voiceBaseText $finalText"
+        updatePromptText(combined)
       },
       onRms = { rms -> draftState.value = draftState.value.copy(voiceRmsAmplitude = rms) },
       onError = { err -> draftState.value = draftState.value.copy(snackbarMessage = err) },
@@ -311,10 +315,13 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   fun startNewChat() {
     tts?.stop()
-    voiceHelper.cancelRecording()
+    voiceHelper.cancelAll()
     activeConversationId.value = null
     activeMessageAId = null
     resetTurnFlags()
+    viewModelScope.launch {
+      prefsRepo.setModality(Modality.AUTO)
+    }
     draftState.value =
       draftState.value.copy(
         promptText = "",
@@ -328,7 +335,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   fun openConversation(conversationId: String) {
     tts?.stop()
-    voiceHelper.cancelRecording()
+    voiceHelper.cancelAll()
     activeConversationId.value = conversationId
     activeMessageAId = null
     resetTurnFlags()
@@ -391,6 +398,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   fun startVoiceListening() {
     tts?.stop()
+    voiceBaseText = draftState.value.promptText.trim()
     draftState.value = draftState.value.copy(isListeningVoice = true)
     voiceHelper.startListening()
   }
@@ -402,65 +410,36 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   private fun sendVoiceAudioPrompt(audioPayload: AudioPayload) {
     val state = uiState.value
-    val convId = state.activeConversationId ?: UUID.randomUUID().toString()
-    val existingTitle = state.conversations.firstOrNull { it.id == convId }?.title
-    val conversationTitle = existingTitle ?: "Voice Conversation"
-    activeConversationId.value = convId
+    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
+    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
 
-    val turnGroupId = UUID.randomUUID().toString()
-    val userMsgId = UUID.randomUUID().toString()
-    val msgAId = UUID.randomUUID().toString()
-
-    activeMessageAId = msgAId
-    resetTurnFlags()
-
-    val modelForTurn = state.primaryModel
     draftState.value =
       draftState.value.copy(
-        promptText = "",
-        pendingAttachments = emptyList(),
-        mentionQuery = null,
-        isStreaming = true,
-        isViewMoreExpanded = false,
+        snackbarMessage = "Transcribing voice to text...",
       )
 
     viewModelScope.launch {
-      chatRepo.saveConversation(
-        id = convId,
-        title = conversationTitle,
-        chatMode = ChatMode.DIRECT,
-        modality = state.modality,
-        primaryModelId = modelForTurn.id,
-        secondaryModelId = state.secondaryModelId,
-      )
-      chatRepo.insertMessage(
-        id = userMsgId,
-        conversationId = convId,
-        turnGroupId = turnGroupId,
-        role = MessageRole.USER,
-        modelId = "user",
-        content = "🎤 Voice Message",
-      )
-      chatRepo.insertMessage(
-        id = msgAId,
-        conversationId = convId,
-        turnGroupId = turnGroupId,
-        role = MessageRole.ASSISTANT_A,
-        modelId = modelForTurn.id,
-        revealedModelName = modelForTurn.name,
-        content = "",
-        isStreaming = true,
-      )
+      val transcribePrompt =
+        "Transcribe this audio accurately into text in the exact language spoken (e.g., Bengali script if spoken in Bengali, English if spoken in English). Output ONLY the transcribed words without any quotes, labels, or extra explanation."
 
-      val voicePrompt =
-        "Listen carefully to this voice message and respond directly, naturally, and helpfully in the same language the user spoke (e.g., Bengali if spoken in Bengali)."
-      runDirectApiTurn(
-        state = state,
-        messageId = msgAId,
-        prompt = voicePrompt,
-        imagePayload = null,
-        audioPayload = audioPayload,
-        shouldSpeakReply = true,
+      DirectApiClient.complete(config, transcribePrompt, null, audioPayload).fold(
+        onSuccess = { transcript ->
+          val cleanText = transcript.trim()
+          if (cleanText.isNotBlank()) {
+            val combined = if (voiceBaseText.isEmpty()) cleanText else "$voiceBaseText $cleanText"
+            updatePromptText(combined)
+            draftState.value = draftState.value.copy(snackbarMessage = null)
+          } else {
+            draftState.value =
+              draftState.value.copy(snackbarMessage = "Could not hear clear speech. Try again.")
+          }
+        },
+        onFailure = { error ->
+          draftState.value =
+            draftState.value.copy(
+              snackbarMessage = "Voice transcription error: ${error.message ?: "Unknown error"}"
+            )
+        },
       )
     }
   }
@@ -541,7 +520,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         modelId = routed.id,
         revealedModelName =
           if (state.modality == Modality.IMAGE) {
-            "Bee Ai Image (Free)"
+            "Gemini Image"
           } else if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
             "Max → ${routed.name}"
           } else {
@@ -553,7 +532,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
       val imagePayload = firstAttachment?.let { readImagePayload(it.uriString) }
       if (state.modality == Modality.IMAGE) {
-        runFreeImageTurn(state, msgAId, finalPrompt, imagePayload)
+        runGeminiImageTurn(state, msgAId, finalPrompt, imagePayload)
       } else {
         runDirectApiTurn(state, msgAId, finalPrompt, imagePayload, null, shouldSpeakReply)
       }
@@ -573,7 +552,19 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       }.getOrNull()
     }
 
-  private suspend fun runFreeImageTurn(
+  private suspend fun saveBase64ImageToCache(payload: ImagePayload): String? =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val bytes = Base64.decode(payload.base64Data, Base64.DEFAULT)
+        val ext = if (payload.mimeType.contains("jpeg") || payload.mimeType.contains("jpg")) "jpg" else "png"
+        val dir = File(getApplication<Application>().filesDir, "generated_images").apply { mkdirs() }
+        val file = File(dir, "gemini_${System.currentTimeMillis()}.$ext")
+        file.writeBytes(bytes)
+        file.absolutePath
+      }.getOrNull()
+    }
+
+  private suspend fun runGeminiImageTurn(
     state: BeeAiUiState,
     messageId: String,
     prompt: String,
@@ -582,38 +573,49 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
     val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
 
-    DirectApiClient.generateFreeImageUrl(
+    DirectApiClient.generateGeminiNativeImage(
+      config = config,
       prompt = prompt,
       referenceImage = referenceImage,
-      visionConfig = config,
     ).fold(
-      onSuccess = { imageUrl ->
-        val caption =
-          if (referenceImage != null) {
-            "Generated variation from reference image for: $prompt"
-          } else {
-            "Generated image for: $prompt"
-          }
-        chatRepo.updateStreamingMessage(
-          id = messageId,
-          content = caption,
-          mediaUrl = imageUrl,
-          mediaType = "image",
-          isStreaming = false,
-        )
+      onSuccess = { generatedPayload ->
+        val localPath = saveBase64ImageToCache(generatedPayload).orEmpty()
+        if (localPath.isBlank()) {
+          chatRepo.updateStreamingMessage(
+            id = messageId,
+            content = "Could not save generated Gemini image.",
+            mediaUrl = "",
+            mediaType = "",
+            isStreaming = false,
+          )
+        } else {
+          val caption =
+            if (referenceImage != null) {
+              "Edited image with Gemini for: $prompt"
+            } else {
+              "Generated image with Gemini for: $prompt"
+            }
+          chatRepo.updateStreamingMessage(
+            id = messageId,
+            content = caption,
+            mediaUrl = localPath,
+            mediaType = "image",
+            isStreaming = false,
+          )
+        }
         draftState.value = draftState.value.copy(isStreaming = false)
       },
       onFailure = { error ->
-        val reason = error.message ?: "Image generation failed"
+        val reason = error.message ?: "Gemini image generation failed"
         chatRepo.updateStreamingMessage(
           id = messageId,
-          content = "Image error: $reason",
+          content = "Gemini Image error: $reason",
           mediaUrl = "",
           mediaType = "",
           isStreaming = false,
         )
         draftState.value =
-          draftState.value.copy(isStreaming = false, snackbarMessage = "Image error: $reason")
+          draftState.value.copy(isStreaming = false, snackbarMessage = "Gemini Image: $reason")
       },
     )
   }
@@ -780,7 +782,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   override fun onCleared() {
     super.onCleared()
-    voiceHelper.cancelRecording()
+    voiceHelper.cancelAll()
     tts?.stop()
     tts?.shutdown()
   }
