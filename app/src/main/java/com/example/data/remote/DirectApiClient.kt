@@ -19,6 +19,11 @@ data class ImagePayload(
   val mimeType: String = "image/jpeg",
 )
 
+data class AudioPayload(
+  val base64Data: String,
+  val mimeType: String = "audio/mp4",
+)
+
 object DirectApiClient {
   private val JSON = "application/json; charset=utf-8".toMediaType()
   private const val AGENT_ROUTER_USER_AGENT = "Kilo-Code/5.3.0"
@@ -35,6 +40,7 @@ object DirectApiClient {
     config: DirectApiConfig,
     prompt: String,
     image: ImagePayload? = null,
+    audio: AudioPayload? = null,
   ): Result<String> =
     withContext(Dispatchers.IO) {
       runCatching {
@@ -42,19 +48,13 @@ object DirectApiClient {
           throw DirectApiException("Add a provider, a model name and an API key in Settings first.")
         }
         when (config.provider.style) {
-          ApiStyle.GEMINI -> callGemini(config, prompt, image)
+          ApiStyle.GEMINI -> callGemini(config, prompt, image, audio)
           ApiStyle.OPENAI -> callOpenAiCompatible(config, prompt, image)
           ApiStyle.ANTHROPIC -> callAnthropic(config, prompt)
         }
       }
     }
 
-  /**
-   * ফ্রি ইমেজ জেনারেশন (Text-to-Image এবং Vision-guided Image-to-Image)।
-   * যদি রেফারেন্স ছবি (referenceImage) দেওয়া থাকে, তবে প্রথমে ফ্রি Gemini Vision
-   * ছবিটি বিশ্লেষণ করে নিখুঁত ইংরেজি ইমেজ-প্রম্পট তৈরি করে এবং সেই প্রম্পট দিয়ে
-   * Pollinations Free Endpoint থেকে নতুন ছবি জেনারেট করে।
-   */
   suspend fun generateFreeImageUrl(
     prompt: String,
     referenceImage: ImagePayload? = null,
@@ -79,7 +79,7 @@ object DirectApiClient {
 
             runCatching {
               when (visionConfig.provider.style) {
-                ApiStyle.GEMINI -> callGemini(visionConfig, visionInstruction, referenceImage)
+                ApiStyle.GEMINI -> callGemini(visionConfig, visionInstruction, referenceImage, null)
                 ApiStyle.OPENAI ->
                   callOpenAiCompatible(visionConfig, visionInstruction, referenceImage)
                 else -> basePrompt
@@ -101,73 +101,6 @@ object DirectApiClient {
           }
         }
         imageUrl
-      }
-    }
-
-  /**
-   * নেটিভ Gemini Image-to-Image এন্ডপয়েন্ট (যদি কখনো নেটিভ ইমেজ আউটপুট সাপোর্টেড
-   * কোনো ফ্রি মডেল ব্যবহার করা হয়, যেমন gemini-2.0-flash-exp-image-generation)।
-   */
-  suspend fun generateNativeGeminiImageBase64(
-    config: DirectApiConfig,
-    prompt: String,
-    referenceImage: ImagePayload? = null,
-  ): Result<String> =
-    withContext(Dispatchers.IO) {
-      runCatching {
-        val base = config.baseUrl.trim().trimEnd('/')
-        val url =
-          "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
-
-        val partsArray = JSONArray()
-        if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
-          partsArray.put(
-            JSONObject().put(
-              "inline_data",
-              JSONObject()
-                .put("mime_type", referenceImage.mimeType)
-                .put("data", referenceImage.base64Data),
-            )
-          )
-        }
-        partsArray.put(JSONObject().put("text", prompt))
-
-        val body =
-          JSONObject()
-            .put(
-              "contents",
-              JSONArray().put(
-                JSONObject()
-                  .put("role", "user")
-                  .put("parts", partsArray)
-              ),
-            )
-            .put(
-              "generationConfig",
-              JSONObject().put(
-                "responseModalities",
-                JSONArray().put("TEXT").put("IMAGE"),
-              ),
-            )
-            .toString()
-
-        val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
-        val json = execute(request)
-        val parts =
-          json.optJSONArray("candidates")
-            ?.optJSONObject(0)
-            ?.optJSONObject("content")
-            ?.optJSONArray("parts")
-
-        if (parts != null) {
-          for (i in 0 until parts.length()) {
-            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData")
-              ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
-            val data = inline?.optString("data").orEmpty()
-            if (data.isNotBlank()) return@runCatching data
-          }
-        }
-        throw DirectApiException("No native image returned by model.")
       }
     }
 
@@ -198,6 +131,7 @@ object DirectApiClient {
     config: DirectApiConfig,
     prompt: String,
     image: ImagePayload? = null,
+    audio: AudioPayload? = null,
   ): String {
     val base = config.baseUrl.trim().trimEnd('/')
     val url =
@@ -211,6 +145,16 @@ object DirectApiClient {
           JSONObject()
             .put("mime_type", image.mimeType)
             .put("data", image.base64Data),
+        )
+      )
+    }
+    if (audio != null && audio.base64Data.isNotBlank()) {
+      partsArray.put(
+        JSONObject().put(
+          "inline_data",
+          JSONObject()
+            .put("mime_type", audio.mimeType)
+            .put("data", audio.base64Data),
         )
       )
     }
