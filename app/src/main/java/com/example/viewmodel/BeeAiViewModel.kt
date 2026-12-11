@@ -76,6 +76,7 @@ data class BeeAiUiState(
   val apiKey: String = "",
   val apiModel: String = "",
   val apiBaseUrl: String = "",
+  val savedConfigs: Map<String, DirectApiConfig> = emptyMap(),
 ) {
   val primaryModel: AiModel
     get() = availableModels.firstOrNull { it.id == primaryModelId } ?: availableModels.first()
@@ -177,11 +178,12 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
           primaryModelId = prefs.primaryModelId,
           secondaryModelId = prefs.secondaryModelId,
           connectionStatus = conn,
-          availableModels = withDirectApiModel(models, prefs),
+          availableModels = withDirectApiModels(models, prefs),
           apiProviderId = prefs.apiProviderId,
           apiKey = prefs.apiKey,
           apiModel = prefs.apiModel,
           apiBaseUrl = prefs.apiBaseUrl,
+          savedConfigs = prefs.savedConfigs,
           isApiKeyOpen = draft.isApiKeyOpen,
           conversations = convs,
           activeConversationId = convId,
@@ -212,17 +214,33 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = BeeAiUiState(),
       )
 
-  private fun withDirectApiModel(
+  private fun withDirectApiModels(
     models: List<AiModel>,
     prefs: BeeAiPreferences,
   ): List<AiModel> {
-    val provider = ApiProvider.fromId(prefs.apiProviderId) ?: ApiProvider.GEMINI
-    val config = DirectApiConfig(provider, prefs.apiKey, prefs.apiModel, prefs.apiBaseUrl)
-    if (!prefs.hasApiKey || !config.isUsable) {
-      return models.filterNot { DirectApiCatalog.isDirectApiModel(it.id) }
+    val cleanBase = models.filterNot { DirectApiCatalog.isDirectApiModel(it.id) }
+    val vaultModels =
+      prefs.savedConfigs.values
+        .filter { it.isUsable }
+        .map { DirectApiCatalog.toAiModel(it) }
+    return vaultModels + cleanBase
+  }
+
+  private fun resolveConfigForState(state: BeeAiUiState): DirectApiConfig {
+    val selectedProviderId = DirectApiCatalog.providerIdFromModelId(state.primaryModelId)
+    if (selectedProviderId != null) {
+      state.savedConfigs[selectedProviderId]?.let { if (it.isUsable) return it }
     }
-    val directModel = DirectApiCatalog.toAiModel(config)
-    return models.filterNot { DirectApiCatalog.isDirectApiModel(it.id) } + directModel
+    state.savedConfigs[state.apiProviderId]?.let { if (it.isUsable) return it }
+    state.savedConfigs.values.firstOrNull { it.isUsable }?.let { return it }
+
+    val fallbackProvider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
+    return DirectApiConfig(fallbackProvider, state.apiKey, state.apiModel, state.apiBaseUrl)
+  }
+
+  private fun resolveGeminiConfigForState(state: BeeAiUiState): DirectApiConfig {
+    state.savedConfigs[ApiProvider.GEMINI.id]?.let { if (it.isUsable) return it }
+    return resolveConfigForState(state)
   }
 
   fun updatePromptText(text: String) {
@@ -241,11 +259,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     val current = draftState.value.promptText
     val atIndex = current.lastIndexOf('@')
     val updatedPrompt = if (atIndex >= 0) current.substring(0, atIndex).trimEnd() else current
-    val state = uiState.value
-    viewModelScope.launch {
-      prefsRepo.setSelectedModels(model.id, state.secondaryModelId)
-      prefsRepo.setChatMode(ChatMode.DIRECT)
-    }
+    selectModel(model, false)
     draftState.value =
       draftState.value.copy(
         promptText = updatedPrompt,
@@ -272,6 +286,13 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       prefsRepo.setSelectedModels(model.id, state.secondaryModelId)
       prefsRepo.setChatMode(ChatMode.DIRECT)
+      val providerId = DirectApiCatalog.providerIdFromModelId(model.id)
+      if (providerId != null) {
+        val cfg = state.savedConfigs[providerId]
+        if (cfg != null && cfg.isUsable) {
+          prefsRepo.setApiConfig(cfg.provider.id, cfg.apiKey, cfg.model, cfg.baseUrl)
+        }
+      }
     }
   }
 
@@ -410,8 +431,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
 
   private fun sendVoiceAudioPrompt(audioPayload: AudioPayload) {
     val state = uiState.value
-    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
-    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
+    val config = resolveGeminiConfigForState(state)
 
     draftState.value =
       draftState.value.copy(
@@ -473,6 +493,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     activeMessageAId = msgAId
     resetTurnFlags()
 
+    val activeConfig = resolveConfigForState(state)
     val modelForTurn = state.primaryModel
     val shouldSpeakReply = speakNextReply
     speakNextReply = false
@@ -506,26 +527,22 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         attachmentName = combinedNames,
       )
 
-      val routed =
-        if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
-          AiModelCatalog.resolveMaxRouteTarget(state.modality, finalPrompt)
+      val displayLabel =
+        if (state.modality == Modality.IMAGE) {
+          "Gemini Image"
+        } else if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID && activeConfig.isUsable) {
+          "Max → ${activeConfig.model}"
         } else {
-          modelForTurn
+          modelForTurn.name
         }
+
       chatRepo.insertMessage(
         id = msgAId,
         conversationId = convId,
         turnGroupId = turnGroupId,
         role = MessageRole.ASSISTANT_A,
-        modelId = routed.id,
-        revealedModelName =
-          if (state.modality == Modality.IMAGE) {
-            "Gemini Image"
-          } else if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID) {
-            "Max → ${routed.name}"
-          } else {
-            modelForTurn.name
-          },
+        modelId = modelForTurn.id,
+        revealedModelName = displayLabel,
         content = "",
         isStreaming = true,
       )
@@ -534,7 +551,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       if (state.modality == Modality.IMAGE) {
         runGeminiImageTurn(state, msgAId, finalPrompt, imagePayload)
       } else {
-        runDirectApiTurn(state, msgAId, finalPrompt, imagePayload, null, shouldSpeakReply)
+        runDirectApiTurn(activeConfig, msgAId, finalPrompt, imagePayload, null, shouldSpeakReply)
       }
     }
   }
@@ -570,8 +587,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     prompt: String,
     referenceImage: ImagePayload?,
   ) {
-    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
-    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
+    val config = resolveGeminiConfigForState(state)
 
     DirectApiClient.generateGeminiNativeImage(
       config = config,
@@ -621,15 +637,13 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   private suspend fun runDirectApiTurn(
-    state: BeeAiUiState,
+    config: DirectApiConfig,
     messageId: String,
     prompt: String,
     imagePayload: ImagePayload?,
     audioPayload: AudioPayload?,
     shouldSpeakReply: Boolean,
   ) {
-    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
-    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
     DirectApiClient.complete(config, prompt, imagePayload, audioPayload).fold(
       onSuccess = { reply ->
         val cleanReply = reply.ifBlank { "(The provider returned an empty reply.)" }
@@ -729,7 +743,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     val cleanModel = model.trim()
     val cleanBase = baseUrl.trim().ifBlank { provider.defaultBaseUrl }
     if (cleanKey.isEmpty()) {
-      clearApiConfig()
+      removeProviderConfig(provider.id)
       return
     }
     if (cleanModel.isEmpty()) {
@@ -746,8 +760,24 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       draftState.value =
         draftState.value.copy(
           isApiKeyOpen = false,
-          snackbarMessage = "Using ${provider.label} with your key",
+          snackbarMessage = "${provider.label} saved & set Live",
         )
+    }
+  }
+
+  fun removeProviderConfig(providerId: String) {
+    viewModelScope.launch {
+      prefsRepo.removeProviderConfig(providerId)
+      val remaining = uiState.value.savedConfigs.filterKeys { it != providerId }.values.firstOrNull { it.isUsable }
+      val nextPrimary =
+        if (remaining != null) {
+          DirectApiCatalog.modelIdFor(remaining.provider.id, remaining.model)
+        } else {
+          AiModelCatalog.MAX_ROUTER_ID
+        }
+      prefsRepo.setSelectedModels(nextPrimary, uiState.value.secondaryModelId)
+      draftState.value =
+        draftState.value.copy(snackbarMessage = "Removed provider key")
     }
   }
 
@@ -756,7 +786,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       prefsRepo.clearApiConfig()
       prefsRepo.setSelectedModels(AiModelCatalog.MAX_ROUTER_ID, uiState.value.secondaryModelId)
       draftState.value =
-        draftState.value.copy(isApiKeyOpen = false, snackbarMessage = "API key removed")
+        draftState.value.copy(isApiKeyOpen = false, snackbarMessage = "All API keys removed")
     }
   }
 
