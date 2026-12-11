@@ -1,7 +1,7 @@
-
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
@@ -44,15 +45,17 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.model.AiModelCatalog
 import com.example.model.AiModel
+import com.example.model.AiModelCatalog
 import com.example.model.ChatMode
+import com.example.model.DirectApiCatalog
 import com.example.model.ModelCapability
 import com.example.model.ModelFilterTab
 import com.example.ui.theme.EmeraldConnected
@@ -225,7 +228,7 @@ fun ModelSearchBottomSheet(
         }
 
     val filteredModels =
-        if (q.isEmpty()) {
+        (if (q.isEmpty()) {
             candidateModels
         } else {
             candidateModels.filter { model ->
@@ -236,6 +239,12 @@ fun ModelSearchBottomSheet(
                     model.capabilities.any {
                         it.label.lowercase().contains(q)
                     }
+            }
+        }).sortedByDescending { model ->
+            when {
+                DirectApiCatalog.isDirectApiModel(model.id) -> 2
+                model.id == AiModelCatalog.MAX_ROUTER_ID -> 1
+                else -> 0
             }
         }
 
@@ -302,43 +311,9 @@ fun ModelSearchBottomSheet(
                     )
 
                     Text(
-                        text = "Tip: Choose one model. Your next prompt will go to it.",
+                        text = "Saved API keys are marked Live. Unconfigured models show Unavailable.",
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.textPrimary,
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Surface(
-                    onClick = {
-                        onChatModeChange(ChatMode.DIRECT)
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    color = colors.primaryAccent,
-                    border = BorderStroke(
-                        1.dp,
-                        colors.primaryAccent,
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("mode_direct"),
-                ) {
-                    Text(
-                        text = "Direct Chat",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(
-                            horizontal = 8.dp,
-                            vertical = 10.dp,
-                        ),
                     )
                 }
             }
@@ -456,28 +431,32 @@ fun ModelSearchBottomSheet(
 
                     val isSelected = model.id == primaryModelId
                     val isRouter = model.id == AiModelCatalog.MAX_ROUTER_ID
+                    val isLiveApi = DirectApiCatalog.isDirectApiModel(model.id)
+                    val isAvailable = isLiveApi || isRouter
 
                     Surface(
                         onClick = {
                             onModelSelect(model, false)
                             onDismiss()
                         },
+                        enabled = isAvailable,
                         shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) {
-                            EmeraldConnected.copy(alpha = 0.08f)
-                        } else {
-                            colors.glassSurface
+                        color = when {
+                            isSelected -> EmeraldConnected.copy(alpha = 0.10f)
+                            isLiveApi -> colors.glassSurface
+                            else -> colors.glassSurface.copy(alpha = 0.55f)
                         },
                         border = BorderStroke(
                             1.dp,
-                            if (isSelected) {
-                                EmeraldConnected.copy(alpha = 0.65f)
-                            } else {
-                                colors.glassBorder
+                            when {
+                                isSelected -> EmeraldConnected.copy(alpha = 0.70f)
+                                isLiveApi -> EmeraldConnected.copy(alpha = 0.35f)
+                                else -> colors.glassBorder
                             },
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .alpha(if (isAvailable) 1f else 0.62f)
                             .testTag("model_row_${model.id}"),
                     ) {
                         Row(
@@ -493,51 +472,114 @@ fun ModelSearchBottomSheet(
                                 size = 24.dp,
                             )
 
-                            Row(
+                            Column(
                                 modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text(
-                                    text = model.name,
-                                    style = if (isRouter) {
-                                        MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    } else {
-                                        MaterialTheme.typography.bodyMedium.copy(
-                                            fontFamily = JetBrainsMonoFamily,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    },
-                                    color = colors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(
-                                        1f,
-                                        fill = false,
-                                    ),
-                                )
-
-                                if (isRouter) {
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = colors.primaryAccent.copy(
-                                            alpha = 0.14f
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = model.name,
+                                        style = if (isRouter) {
+                                            MaterialTheme.typography.titleMedium.copy(
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        } else {
+                                            MaterialTheme.typography.bodyMedium.copy(
+                                                fontFamily = JetBrainsMonoFamily,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        },
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(
+                                            1f,
+                                            fill = false,
                                         ),
-                                    ) {
-                                        Text(
-                                            text = "Router",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontWeight = FontWeight.SemiBold
-                                            ),
-                                            color = colors.primaryAccent,
-                                            modifier = Modifier.padding(
-                                                horizontal = 6.dp,
-                                                vertical = 2.dp,
-                                            ),
-                                        )
+                                    )
+
+                                    if (isLiveApi) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = EmeraldConnected.copy(alpha = 0.15f),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(
+                                                    horizontal = 7.dp,
+                                                    vertical = 2.dp,
+                                                ),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .background(EmeraldConnected, CircleShape)
+                                                )
+                                                Text(
+                                                    text = "Live",
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.Bold
+                                                    ),
+                                                    color = EmeraldConnected,
+                                                )
+                                            }
+                                        }
+                                    } else if (isRouter) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = colors.primaryAccent.copy(alpha = 0.14f),
+                                        ) {
+                                            Text(
+                                                text = "Auto",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = colors.primaryAccent,
+                                                modifier = Modifier.padding(
+                                                    horizontal = 6.dp,
+                                                    vertical = 2.dp,
+                                                ),
+                                            )
+                                        }
+                                    } else {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = colors.textSecondary.copy(alpha = 0.12f),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(
+                                                    horizontal = 6.dp,
+                                                    vertical = 2.dp,
+                                                ),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Lock,
+                                                    contentDescription = null,
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.size(10.dp),
+                                                )
+                                                Text(
+                                                    text = "Unavailable",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textSecondary,
+                                                )
+                                            }
+                                        }
                                     }
+                                }
+
+                                if (isLiveApi) {
+                                    Text(
+                                        text = model.provider,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary,
+                                    )
                                 }
                             }
 
@@ -545,9 +587,7 @@ fun ModelSearchBottomSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                if (
-                                    ModelCapability.ROUTER in model.capabilities
-                                ) {
+                                if (ModelCapability.ROUTER in model.capabilities) {
                                     Icon(
                                         imageVector = Icons.Rounded.AltRoute,
                                         contentDescription = "Auto-Router",
@@ -556,41 +596,29 @@ fun ModelSearchBottomSheet(
                                     )
                                 }
 
-                                if (
-                                    ModelCapability.WEB_SEARCH in model.capabilities
-                                ) {
+                                if (ModelCapability.WEB_SEARCH in model.capabilities) {
                                     Icon(
                                         imageVector = Icons.Rounded.Public,
                                         contentDescription = "Web Search",
-                                        tint = colors.textSecondary.copy(
-                                            alpha = 0.85f
-                                        ),
+                                        tint = colors.textSecondary.copy(alpha = 0.85f),
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
 
-                                if (
-                                    ModelCapability.IMAGE_EDIT in model.capabilities
-                                ) {
+                                if (ModelCapability.IMAGE_EDIT in model.capabilities) {
                                     Icon(
                                         imageVector = Icons.Rounded.AutoFixHigh,
                                         contentDescription = "Image Edit",
-                                        tint = colors.textSecondary.copy(
-                                            alpha = 0.85f
-                                        ),
+                                        tint = colors.textSecondary.copy(alpha = 0.85f),
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
 
-                                if (
-                                    ModelCapability.IMAGE_GEN in model.capabilities
-                                ) {
+                                if (ModelCapability.IMAGE_GEN in model.capabilities) {
                                     Icon(
                                         imageVector = Icons.Rounded.Image,
                                         contentDescription = "Image Gen",
-                                        tint = colors.textSecondary.copy(
-                                            alpha = 0.85f
-                                        ),
+                                        tint = colors.textSecondary.copy(alpha = 0.85f),
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
@@ -601,9 +629,7 @@ fun ModelSearchBottomSheet(
                                         color = EmeraldConnected,
                                         modifier = Modifier.size(22.dp),
                                     ) {
-                                        Box(
-                                            contentAlignment = Alignment.Center
-                                        ) {
+                                        Box(contentAlignment = Alignment.Center) {
                                             Icon(
                                                 imageVector = Icons.Rounded.Check,
                                                 contentDescription = "Active model",
