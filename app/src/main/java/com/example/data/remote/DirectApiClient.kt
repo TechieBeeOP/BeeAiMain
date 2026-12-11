@@ -83,6 +83,27 @@ object DirectApiClient {
   }
 
   private fun callOpenAiCompatible(config: DirectApiConfig, prompt: String): String {
+    val modelName = config.model.trim()
+    // gpt-6 বা codex সিরিজের মডেল সরাসরি /v1/responses এন্ডপয়েন্ট ব্যবহার করে
+    if (modelName.startsWith("gpt-6", ignoreCase = true) ||
+      modelName.contains("codex", ignoreCase = true)
+    ) {
+      return callOpenAiResponses(config, prompt)
+    }
+
+    return try {
+      callOpenAiChatCompletions(config, prompt)
+    } catch (e: DirectApiException) {
+      // সার্ভার যদি /v1/responses ব্যবহার করতে বলে, তবে স্বয়ংক্রিয়ভাবে সেখানে রিট্রাই করবে
+      if (e.message?.contains("/v1/responses", ignoreCase = true) == true) {
+        callOpenAiResponses(config, prompt)
+      } else {
+        throw e
+      }
+    }
+  }
+
+  private fun callOpenAiChatCompletions(config: DirectApiConfig, prompt: String): String {
     val base = config.baseUrl.trim().trimEnd('/')
     val url =
       if (base.endsWith("/v1")) "$base/chat/completions" else "$base/v1/chat/completions"
@@ -117,6 +138,55 @@ object DirectApiClient {
       throw DirectApiException(errorMessageFrom(json) ?: "Provider returned an empty response.")
     }
     return content.trim()
+  }
+
+  private fun callOpenAiResponses(config: DirectApiConfig, prompt: String): String {
+    val base = config.baseUrl.trim().trimEnd('/')
+    val url = if (base.endsWith("/v1")) "$base/responses" else "$base/v1/responses"
+    val body =
+      JSONObject()
+        .put("model", config.model.trim())
+        .put("input", prompt)
+        .put("stream", false)
+        .toString()
+
+    val requestBuilder =
+      Request.Builder()
+        .url(url)
+        .header("Authorization", "Bearer ${config.apiKey.trim()}")
+        .header("Content-Type", "application/json")
+        .post(body.toRequestBody(JSON))
+
+    if (base.contains("agentrouter.org", ignoreCase = true)) {
+      requestBuilder.header("User-Agent", AGENT_ROUTER_USER_AGENT)
+    }
+
+    val json = execute(requestBuilder.build())
+
+    // Responses API থেকে আউটপুট টেক্সট বের করা
+    val directOutput = json.optString("output_text").trim()
+    if (directOutput.isNotBlank()) return directOutput
+
+    val outputArray = json.optJSONArray("output")
+    val text = StringBuilder()
+    if (outputArray != null) {
+      for (i in 0 until outputArray.length()) {
+        val item = outputArray.optJSONObject(i) ?: continue
+        val contentArray = item.optJSONArray("content")
+        if (contentArray != null) {
+          for (j in 0 until contentArray.length()) {
+            val block = contentArray.optJSONObject(j) ?: continue
+            val partText = block.optString("text")
+            if (partText.isNotBlank()) text.append(partText)
+          }
+        }
+      }
+    }
+
+    if (text.isBlank()) {
+      throw DirectApiException(errorMessageFrom(json) ?: "Provider returned an empty response.")
+    }
+    return text.toString().trim()
   }
 
   private fun callAnthropic(config: DirectApiConfig, prompt: String): String {
