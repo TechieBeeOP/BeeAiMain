@@ -227,15 +227,21 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   private fun resolveConfigForState(state: BeeAiUiState): DirectApiConfig {
-    val selectedProviderId = DirectApiCatalog.providerIdFromModelId(state.primaryModelId)
-    if (selectedProviderId != null) {
-      state.savedConfigs[selectedProviderId]?.let { if (it.isUsable) return it }
+    val selectedSlotId = DirectApiCatalog.providerIdFromModelId(state.primaryModelId)
+    if (selectedSlotId != null) {
+      state.savedConfigs[selectedSlotId]?.let { if (it.isUsable) return it }
     }
     state.savedConfigs[state.apiProviderId]?.let { if (it.isUsable) return it }
     state.savedConfigs.values.firstOrNull { it.isUsable }?.let { return it }
 
     val fallbackProvider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
-    return DirectApiConfig(fallbackProvider, state.apiKey, state.apiModel, state.apiBaseUrl)
+    return DirectApiConfig(
+      provider = fallbackProvider,
+      apiKey = state.apiKey,
+      model = state.apiModel,
+      baseUrl = state.apiBaseUrl,
+      slotId = state.apiProviderId.ifBlank { fallbackProvider.id },
+    )
   }
 
   private fun resolveGeminiConfigForState(state: BeeAiUiState): DirectApiConfig {
@@ -286,11 +292,11 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       prefsRepo.setSelectedModels(model.id, state.secondaryModelId)
       prefsRepo.setChatMode(ChatMode.DIRECT)
-      val providerId = DirectApiCatalog.providerIdFromModelId(model.id)
-      if (providerId != null) {
-        val cfg = state.savedConfigs[providerId]
+      val slotId = DirectApiCatalog.providerIdFromModelId(model.id)
+      if (slotId != null) {
+        val cfg = state.savedConfigs[slotId]
         if (cfg != null && cfg.isUsable) {
-          prefsRepo.setApiConfig(cfg.provider.id, cfg.apiKey, cfg.model, cfg.baseUrl)
+          prefsRepo.setApiConfig(cfg.slotId, cfg.apiKey, cfg.model, cfg.baseUrl)
         }
       }
     }
@@ -531,7 +537,7 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         if (state.modality == Modality.IMAGE) {
           "Gemini Image"
         } else if (modelForTurn.id == AiModelCatalog.MAX_ROUTER_ID && activeConfig.isUsable) {
-          "Max → ${activeConfig.model}"
+          "BeeMax → ${activeConfig.model}"
         } else {
           modelForTurn.name
         }
@@ -737,13 +743,14 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
     draftState.value = draftState.value.copy(isApiKeyOpen = open)
   }
 
-  fun saveApiConfig(providerId: String, apiKey: String, model: String, baseUrl: String) {
-    val provider = ApiProvider.fromId(providerId) ?: ApiProvider.GEMINI
+  fun saveApiConfig(slotId: String, apiKey: String, model: String, baseUrl: String) {
+    val provider = ApiProvider.fromId(slotId) ?: ApiProvider.GEMINI
+    val cleanSlotId = slotId.ifBlank { provider.id }
     val cleanKey = apiKey.trim()
     val cleanModel = model.trim()
     val cleanBase = baseUrl.trim().ifBlank { provider.defaultBaseUrl }
     if (cleanKey.isEmpty()) {
-      removeProviderConfig(provider.id)
+      removeProviderConfig(cleanSlotId)
       return
     }
     if (cleanModel.isEmpty()) {
@@ -752,32 +759,33 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
     viewModelScope.launch {
-      prefsRepo.setApiConfig(provider.id, cleanKey, cleanModel, cleanBase)
+      prefsRepo.setApiConfig(cleanSlotId, cleanKey, cleanModel, cleanBase)
       prefsRepo.setSelectedModels(
-        DirectApiCatalog.modelIdFor(provider.id, cleanModel),
+        DirectApiCatalog.modelIdFor(cleanSlotId, cleanModel),
         uiState.value.secondaryModelId,
       )
       draftState.value =
         draftState.value.copy(
           isApiKeyOpen = false,
-          snackbarMessage = "${provider.label} saved & set Live",
+          snackbarMessage = "$cleanModel saved & set Live",
         )
     }
   }
 
-  fun removeProviderConfig(providerId: String) {
+  fun removeProviderConfig(slotId: String) {
     viewModelScope.launch {
-      prefsRepo.removeProviderConfig(providerId)
-      val remaining = uiState.value.savedConfigs.filterKeys { it != providerId }.values.firstOrNull { it.isUsable }
+      prefsRepo.removeProviderConfig(slotId)
+      val remaining =
+        uiState.value.savedConfigs.filterKeys { it != slotId }.values.firstOrNull { it.isUsable }
       val nextPrimary =
         if (remaining != null) {
-          DirectApiCatalog.modelIdFor(remaining.provider.id, remaining.model)
+          DirectApiCatalog.modelIdFor(remaining.slotId, remaining.model)
         } else {
           AiModelCatalog.MAX_ROUTER_ID
         }
       prefsRepo.setSelectedModels(nextPrimary, uiState.value.secondaryModelId)
       draftState.value =
-        draftState.value.copy(snackbarMessage = "Removed provider key")
+        draftState.value.copy(snackbarMessage = "Removed API key")
     }
   }
 
