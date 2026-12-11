@@ -472,10 +472,10 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
         isStreaming = true,
       )
 
+      val imagePayload = firstAttachment?.let { readImagePayload(it.uriString) }
       if (state.modality == Modality.IMAGE) {
-        runFreeImageTurn(msgAId, finalPrompt)
+        runFreeImageTurn(state, msgAId, finalPrompt, imagePayload)
       } else {
-        val imagePayload = firstAttachment?.let { readImagePayload(it.uriString) }
         runDirectApiTurn(state, msgAId, finalPrompt, imagePayload, shouldSpeakReply)
       }
     }
@@ -494,12 +494,30 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
       }.getOrNull()
     }
 
-  private suspend fun runFreeImageTurn(messageId: String, prompt: String) {
-    DirectApiClient.generateFreeImageUrl(prompt).fold(
+  private suspend fun runFreeImageTurn(
+    state: BeeAiUiState,
+    messageId: String,
+    prompt: String,
+    referenceImage: ImagePayload?,
+  ) {
+    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
+    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
+
+    DirectApiClient.generateFreeImageUrl(
+      prompt = prompt,
+      referenceImage = referenceImage,
+      visionConfig = config,
+    ).fold(
       onSuccess = { imageUrl ->
+        val caption =
+          if (referenceImage != null) {
+            "Generated variation from reference image for: $prompt"
+          } else {
+            "Generated image for: $prompt"
+          }
         chatRepo.updateStreamingMessage(
           id = messageId,
-          content = "Generated image for: $prompt",
+          content = caption,
           mediaUrl = imageUrl,
           mediaType = "image",
           isStreaming = false,
