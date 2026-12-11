@@ -1,0 +1,1230 @@
+diff --git a/.env.example b/.env.example
+index 8609a88..d424c73 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,7 +1,4 @@
+-# GEMINI_API_KEY: Required for Gemini AI API calls.
+-# This is a placeholder key.
+-# AI Studio automatically injects this at runtime from user secrets.
+-# Users configure this via the Secrets panel in the AI Studio UI.
+-# IMPORTANT: Uncomment the line below if your app uses the Gemini API.
+-# If left commented out, the key will NOT be packaged in the APK.
+-# GEMINI_API_KEY=MY_GEMINI_API_KEY
++# Bee AI needs no build-time API keys.
++# Add your own AI provider key inside the app: Settings -> Add your AI API key.
++# Keys typed in the app stay in private app storage on the device and are
++# never written to this file or committed to the repository.
+diff --git a/README.md b/README.md
+index 465a1a9..e358428 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,7 @@
+ - 🧊 **Frosted Glass UI:** A modern translucent interface with a premium glass-inspired design.
+ - 🤖 **AI Companion:** AI-powered conversations through Arena.ai workflows.
+ - ⚔️ **Multi-Model Arena Battles:** Compare responses from multiple AI models.
++- 🔑 **Bring Your Own Key:** Add an API key for Gemini, OpenAI, Claude, OpenRouter or any OpenAI-compatible server and chat with it directly.
+ - 💬 **Local Chat History:** Keep your conversations stored locally.
+ - 🎙️ **Voice Dictation:** Interact with AI using voice input.
+ - 📱 **Native Android Experience:** Built with Kotlin and Jetpack Compose.
+@@ -71,32 +72,38 @@ git clone https://github.com/TechieBeeOP/Bee-Ai.git
+ cd Bee-Ai
+ ```
+ 
+-**2. Configure environment variables**
++**2. Open the project**
+ 
+-Create a `.env` file in the project root:
++Open the project in Android Studio and allow Gradle to sync. No `.env` file or build-time API key is needed.
+ 
+-```env
+-GEMINI_API_KEY=your_gemini_api_key_here
+-```
++**3. Build and run**
+ 
+-Configure the Gemini API key if required by your AI integration.
++Select the `app` configuration and run the project on an Android emulator or physical Android device.
+ 
+-**3. Open the project**
++---
+ 
+-Open the project in Android Studio and allow Gradle to sync.
++## 🔑 Use your own AI API key
+ 
+-**4. Build and run**
++You do not need an Arena.ai account to chat. Open **Settings → Add your AI API key**, then:
+ 
+-Select the `app` configuration and run the project on an Android emulator or physical Android device.
++1. Pick a provider: Google Gemini, OpenAI, Anthropic Claude, OpenRouter, or Custom.
++2. Type the model name (for example `gemini-2.5-flash`, `gpt-4o-mini`, `claude-sonnet-4-5`).
++3. Paste your API key. For Custom, also set the base URL of your OpenAI-compatible server.
++4. Tap **Save key**. The model appears in the model list and your prompts go straight to that provider.
++
++The key is stored in the app's private preferences on the phone only. It is never written to the repository or sent to Arena.ai. Direct API mode is text-only.
++
++---
+ 
+ ---
+ 
+ ## 🔐 Security
+ 
+ - Never commit API keys or private credentials to the repository.
+-- Keep your `.env` file out of version control.
+-- Store sensitive credentials in GitHub Secrets.
++- API keys added in the app stay on the device, in private app storage.
++- Store build and signing credentials in GitHub Secrets.
+ - Never expose signing keys or passwords publicly.
++- The in-app WebView loads only `arena.ai` (and its subdomains) and the sign-in providers used by Arena.ai. Other links open in the normal browser, so they cannot reach the app's JavaScript bridge.
+ 
+ ---
+ 
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index ee32f1d..a823d19 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -125,7 +125,7 @@ dependencies {
+   implementation(libs.kotlinx.coroutines.core)
+   // implementation(libs.logging.interceptor)
+   // implementation(libs.moshi.kotlin)
+-  // implementation(libs.okhttp)
++  implementation(libs.okhttp)
+   // implementation(libs.play.services.location)
+   // implementation(libs.retrofit)
+   testImplementation(libs.androidx.compose.ui.test.junit4)
+diff --git a/app/src/main/java/com/example/bridge/ArenaWebViewBridge.kt b/app/src/main/java/com/example/bridge/ArenaWebViewBridge.kt
+index aa6402a..e33e907 100644
+--- a/app/src/main/java/com/example/bridge/ArenaWebViewBridge.kt
++++ b/app/src/main/java/com/example/bridge/ArenaWebViewBridge.kt
+@@ -2,6 +2,9 @@ package com.example.bridge
+ 
+ import android.annotation.SuppressLint
+ import android.content.Context
++import android.content.Intent
++import android.graphics.Bitmap
++import android.net.Uri
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.Message
+@@ -63,6 +66,9 @@ class ArenaWebViewBridge(
+   private var isChallengePopupVisible = false
+   private var lastChallengeTriggerMs = 0L
+ 
++  /** True only while the WebView shows an allowed page (arena.ai or its login pages). */
++  private var allowedPageActive = false
++
+   private val _connectionStatus = MutableStateFlow(ConnectionStatus.CONNECTING)
+   val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+ 
+@@ -79,6 +85,36 @@ class ArenaWebViewBridge(
+   companion object {
+     private const val CHROME_MOBILE_UA =
+       "Mozilla/5.0 (Linux; Android 16; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
++
++    private const val JS_BRIDGE_NAME = "AndroidBeeBridge"
++    private const val ARENA_HOME_URL = "https://arena.ai"
++
++    /**
++     * Hosts that may load inside the hidden WebView.
++     *
++     * This is arena.ai plus every arena.ai subdomain (login, auth and challenge pages),
++     * and the identity providers that Arena.ai uses for sign-in. Any other host is blocked
++     * and opened in the normal browser instead, so it can never reach the JavaScript bridge.
++     */
++    private val ALLOWED_HOSTS =
++      setOf(
++        "arena.ai",
++        "accounts.google.com",
++        "accounts.youtube.com",
++        "appleid.apple.com",
++        "login.microsoftonline.com",
++        "github.com",
++      )
++
++    private fun isArenaHost(host: String?): Boolean {
++      val normalized = host?.lowercase()?.trimEnd('.') ?: return false
++      return normalized == "arena.ai" || normalized.endsWith(".arena.ai")
++    }
++
++    private fun isAllowedHost(host: String?): Boolean {
++      val normalized = host?.lowercase()?.trimEnd('.') ?: return false
++      return normalized in ALLOWED_HOSTS || isArenaHost(normalized)
++    }
+   }
+ 
+   private val bridgeBootstrapScript =
+@@ -1194,8 +1230,6 @@ class ArenaWebViewBridge(
+             settings.javaScriptCanOpenWindowsAutomatically = true
+             cookieManager.setAcceptThirdPartyCookies(this, true)
+ 
+-            addJavascriptInterface(AndroidBridgeInterface(), "AndroidBeeBridge")
+-
+             webChromeClient =
+               object : WebChromeClient() {
+                 override fun onCreateWindow(
+@@ -1213,16 +1247,43 @@ class ArenaWebViewBridge(
+ 
+             webViewClient =
+               object : WebViewClient() {
++                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
++                  super.onPageStarted(view, url, favicon)
++                  view?.let { stopDisallowedNavigation(it, url) }
++                }
++
+                 override fun onPageFinished(view: WebView?, url: String?) {
+                   super.onPageFinished(view, url)
++                  view?.let { applyPagePolicy(it, url) }
+                   CookieManager.getInstance().flush()
++                  if (!allowedPageActive) return
+                   view?.evaluateJavascript(bridgeBootstrapScript, null)
+-                  if (url?.contains("arena.ai") == true) {
++                  if (isArenaHost(runCatching { Uri.parse(url).host }.getOrNull())) {
+                     _connectionStatus.value = ConnectionStatus.ARENA_LIVE
+                   }
+                   checkGateAndAutoResume()
+                 }
+ 
++                override fun shouldOverrideUrlLoading(
++                  view: WebView?,
++                  request: WebResourceRequest?,
++                ): Boolean {
++                  val req = request ?: return true
++                  // Only guard top-level navigation. Scripts, images and styles must load.
++                  if (!req.isForMainFrame) return false
++                  val uri = req.url ?: return true
++                  when (uri.scheme?.lowercase()) {
++                    "about",
++                    "data" -> return false
++                    "http",
++                    "https" ->
++                      if (isAllowedHost(uri.host)) return false
++                    else -> return true
++                  }
++                  openExternally(uri)
++                  return true
++                }
++
+                 override fun onReceivedError(
+                   view: WebView?,
+                   request: WebResourceRequest?,
+@@ -1235,7 +1296,8 @@ class ArenaWebViewBridge(
+                 }
+               }
+ 
+-            loadUrl("https://arena.ai")
++            applyPagePolicy(this, ARENA_HOME_URL)
++            loadUrl(ARENA_HOME_URL)
+           }
+ 
+         sharedWebView = wv
+@@ -1244,6 +1306,43 @@ class ArenaWebViewBridge(
+     }
+   }
+ 
++  /**
++   * Keeps the JavaScript bridge attached only while an allowed page is loaded.
++   * On any other page the bridge is removed, so page scripts cannot call the app.
++   */
++  private fun applyPagePolicy(wv: WebView, url: String?): Boolean {
++    val host = runCatching { Uri.parse(url).host }.getOrNull()
++    val allowed = isAllowedHost(host)
++    allowedPageActive = allowed
++    if (allowed) {
++      wv.addJavascriptInterface(AndroidBridgeInterface(), JS_BRIDGE_NAME)
++    } else {
++      wv.removeJavascriptInterface(JS_BRIDGE_NAME)
++    }
++    return allowed
++  }
++
++  /**
++   * Server-side redirects skip shouldOverrideUrlLoading. Catch them here: remove the
++   * bridge, stop the load and send the link to the normal browser.
++   */
++  private fun stopDisallowedNavigation(wv: WebView, url: String?) {
++    if (applyPagePolicy(wv, url)) return
++    val uri = runCatching { url?.let { Uri.parse(it) } }.getOrNull() ?: return
++    val scheme = uri.scheme?.lowercase()
++    if (scheme != "http" && scheme != "https") return
++    wv.stopLoading()
++    openExternally(uri)
++  }
++
++  private fun openExternally(uri: Uri) {
++    runCatching {
++      val intent =
++        Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++      context.startActivity(intent)
++    }
++  }
++
+   fun syncSelectionToWeb(modality: Modality, model: ArenaModel) {
+     val isMax = model.id == ArenaCatalog.MAX_ROUTER_ID
+     mainHandler.post {
+@@ -1332,7 +1431,7 @@ class ArenaWebViewBridge(
+     mainHandler.post {
+       _connectionStatus.value = ConnectionStatus.CONNECTING
+       CookieManager.getInstance().flush()
+-      sharedWebView?.loadUrl("https://arena.ai")
++      sharedWebView?.loadUrl(ARENA_HOME_URL)
+     }
+   }
+ 
+@@ -1394,6 +1493,12 @@ class ArenaWebViewBridge(
+         emitFallbackError("WebView engine could not initialize. Tap Arena Live to verify.")
+         return@post
+       }
++      if (!allowedPageActive) {
++        emitFallbackError(
++          "Arena.ai is showing a page outside arena.ai. Tap Arena Live at the top to sign in again.",
++        )
++        return@post
++      }
+ 
+       wv.evaluateJavascript(bridgeBootstrapScript, null)
+ 
+@@ -1458,6 +1563,7 @@ class ArenaWebViewBridge(
+ 
+           mainHandler.post {
+             val wv = sharedWebView ?: return@post
++            if (!allowedPageActive) return@post
+             wv.evaluateJavascript("window.BeeAiBridge ? window.BeeAiBridge.pollStream() : '';") { raw ->
+               val clean = decodeJsString(raw)
+               if (clean.isBlank()) return@evaluateJavascript
+@@ -1560,6 +1666,7 @@ class ArenaWebViewBridge(
+ 
+   private fun checkGateAndAutoResume() {
+     val wv = sharedWebView ?: return
++    if (!allowedPageActive) return
+     wv.evaluateJavascript(bridgeBootstrapScript, null)
+     wv.evaluateJavascript("window.BeeAiBridge ? window.BeeAiBridge.checkGate() : '';") { raw ->
+       val gate = decodeJsString(raw)
+@@ -1620,20 +1727,26 @@ class ArenaWebViewBridge(
+   }
+ 
+   private inner class AndroidBridgeInterface {
++    /** Native-side gate: calls from anything but an allowed page are dropped. */
++    private fun trusted(): Boolean = allowedPageActive
++
+     @JavascriptInterface
+     fun onBridgeReady(url: String) {
+-      if (url.contains("arena.ai")) {
++      if (!trusted()) return
++      if (isArenaHost(runCatching { Uri.parse(url).host }.getOrNull())) {
+         _connectionStatus.value = ConnectionStatus.ARENA_LIVE
+       }
+     }
+ 
+     @JavascriptInterface
+     fun onChallengeDetected(reason: String) {
++      if (!trusted()) return
+       mainHandler.post { triggerChallengePopup(reason) }
+     }
+ 
+     @JavascriptInterface
+     fun onModelsDiscovered(jsonArrayString: String) {
++      if (!trusted()) return
+       runCatching {
+         val arr = JSONArray(jsonArrayString)
+         val parsed = mutableListOf<ArenaModel>()
+@@ -1665,6 +1778,7 @@ class ArenaWebViewBridge(
+ 
+     @JavascriptInterface
+     fun openArenaLogin() {
++      if (!trusted()) return
+       mainHandler.post { triggerChallengePopup("manual") }
+     }
+   }
+diff --git a/app/src/main/java/com/example/data/local/PreferencesRepository.kt b/app/src/main/java/com/example/data/local/PreferencesRepository.kt
+index 47a009b..0b6bbd3 100644
+--- a/app/src/main/java/com/example/data/local/PreferencesRepository.kt
++++ b/app/src/main/java/com/example/data/local/PreferencesRepository.kt
+@@ -19,7 +19,14 @@ data class BeeAiPreferences(
+   val primaryModelId: String = "max",
+   val secondaryModelId: String = "gemini-3.8-flash-high",
+   val arenaAccountConnected: Boolean = false,
+-)
++  val apiProviderId: String = "",
++  val apiKey: String = "",
++  val apiModel: String = "",
++  val apiBaseUrl: String = "",
++) {
++  val hasApiKey: Boolean
++    get() = apiKey.isNotBlank() && apiModel.isNotBlank()
++}
+ 
+ class PreferencesRepository(private val context: Context) {
+   private object Keys {
+@@ -29,6 +36,10 @@ class PreferencesRepository(private val context: Context) {
+     val PRIMARY_MODEL = stringPreferencesKey("primary_model")
+     val SECONDARY_MODEL = stringPreferencesKey("secondary_model")
+     val ARENA_CONNECTED = booleanPreferencesKey("arena_connected")
++    val API_PROVIDER = stringPreferencesKey("api_provider")
++    val API_KEY = stringPreferencesKey("api_key")
++    val API_MODEL = stringPreferencesKey("api_model")
++    val API_BASE_URL = stringPreferencesKey("api_base_url")
+   }
+ 
+   val preferences: Flow<BeeAiPreferences> =
+@@ -44,6 +55,10 @@ class PreferencesRepository(private val context: Context) {
+         primaryModelId = prefs[Keys.PRIMARY_MODEL] ?: "max",
+         secondaryModelId = prefs[Keys.SECONDARY_MODEL] ?: "gemini-3.8-flash-high",
+         arenaAccountConnected = prefs[Keys.ARENA_CONNECTED] ?: false,
++        apiProviderId = prefs[Keys.API_PROVIDER].orEmpty(),
++        apiKey = prefs[Keys.API_KEY].orEmpty(),
++        apiModel = prefs[Keys.API_MODEL].orEmpty(),
++        apiBaseUrl = prefs[Keys.API_BASE_URL].orEmpty(),
+       )
+     }
+ 
+@@ -69,4 +84,23 @@ class PreferencesRepository(private val context: Context) {
+   suspend fun setArenaAccountConnected(connected: Boolean) {
+     context.dataStore.edit { it[Keys.ARENA_CONNECTED] = connected }
+   }
++
++  /** Saves the user's own API key. Stored on this device only, never in the repository. */
++  suspend fun setApiConfig(providerId: String, apiKey: String, model: String, baseUrl: String) {
++    context.dataStore.edit {
++      it[Keys.API_PROVIDER] = providerId
++      it[Keys.API_KEY] = apiKey
++      it[Keys.API_MODEL] = model
++      it[Keys.API_BASE_URL] = baseUrl
++    }
++  }
++
++  suspend fun clearApiConfig() {
++    context.dataStore.edit {
++      it.remove(Keys.API_PROVIDER)
++      it.remove(Keys.API_KEY)
++      it.remove(Keys.API_MODEL)
++      it.remove(Keys.API_BASE_URL)
++    }
++  }
+ }
+diff --git a/app/src/main/java/com/example/data/remote/DirectApiClient.kt b/app/src/main/java/com/example/data/remote/DirectApiClient.kt
+new file mode 100644
+index 0000000..48d0d19
+--- /dev/null
++++ b/app/src/main/java/com/example/data/remote/DirectApiClient.kt
+@@ -0,0 +1,177 @@
++package com.example.data.remote
++
++import com.example.model.ApiProvider
++import com.example.model.ApiStyle
++import com.example.model.DirectApiConfig
++import java.util.concurrent.TimeUnit
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import org.json.JSONArray
++import org.json.JSONObject
++
++/**
++ * Calls a third-party chat API with a key the user entered in Settings.
++ * Nothing is sent to arena.ai or to any server other than the chosen provider.
++ */
++object DirectApiClient {
++  private val JSON = "application/json; charset=utf-8".toMediaType()
++
++  private val client: OkHttpClient by lazy {
++    OkHttpClient.Builder()
++      .connectTimeout(30, TimeUnit.SECONDS)
++      .readTimeout(180, TimeUnit.SECONDS)
++      .writeTimeout(60, TimeUnit.SECONDS)
++      .build()
++  }
++
++  suspend fun complete(config: DirectApiConfig, prompt: String): Result<String> =
++    withContext(Dispatchers.IO) {
++      runCatching {
++        if (!config.isUsable) {
++          throw DirectApiException("Add a provider, a model name and an API key in Settings first.")
++        }
++        when (config.provider.style) {
++          ApiStyle.GEMINI -> callGemini(config, prompt)
++          ApiStyle.OPENAI -> callOpenAiCompatible(config, prompt)
++          ApiStyle.ANTHROPIC -> callAnthropic(config, prompt)
++        }
++      }
++    }
++
++  fun modelsEndpointHint(provider: ApiProvider): String =
++    when (provider.style) {
++      ApiStyle.GEMINI -> "https://generativelanguage.googleapis.com"
++      ApiStyle.ANTHROPIC -> "https://api.anthropic.com"
++      ApiStyle.OPENAI -> "https://api.openai.com"
++    }
++
++  private fun callGemini(config: DirectApiConfig, prompt: String): String {
++    val base = config.baseUrl.trim().trimEnd('/')
++    val url =
++      "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
++    val body =
++      JSONObject()
++        .put(
++          "contents",
++          JSONArray().put(
++            JSONObject()
++              .put("role", "user")
++              .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
++          ),
++        )
++        .toString()
++
++    val request = Request.Builder().url(url).post(body.toRequestBody(JSON)).build()
++    val json = execute(request)
++    val candidate = json.optJSONArray("candidates")?.optJSONObject(0)
++    val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
++    val text = StringBuilder()
++    if (parts != null) {
++      for (i in 0 until parts.length()) {
++        text.append(parts.optJSONObject(i)?.optString("text").orEmpty())
++      }
++    }
++    if (text.isBlank()) {
++      throw DirectApiException(errorMessageFrom(json) ?: "Gemini returned an empty response.")
++    }
++    return text.toString().trim()
++  }
++
++  private fun callOpenAiCompatible(config: DirectApiConfig, prompt: String): String {
++    val base = config.baseUrl.trim().trimEnd('/')
++    val url =
++      if (base.endsWith("/v1")) "$base/chat/completions" else "$base/v1/chat/completions"
++    val body =
++      JSONObject()
++        .put("model", config.model.trim())
++        .put(
++          "messages",
++          JSONArray().put(JSONObject().put("role", "user").put("content", prompt)),
++        )
++        .put("stream", false)
++        .toString()
++
++    val request =
++      Request.Builder()
++        .url(url)
++        .header("Authorization", "Bearer ${config.apiKey.trim()}")
++        .header("Content-Type", "application/json")
++        .post(body.toRequestBody(JSON))
++        .build()
++
++    val json = execute(request)
++    val choice = json.optJSONArray("choices")?.optJSONObject(0)
++    val content =
++      choice?.optJSONObject("message")?.optString("content").orEmpty().ifBlank {
++        choice?.optString("text").orEmpty()
++      }
++    if (content.isBlank()) {
++      throw DirectApiException(errorMessageFrom(json) ?: "Provider returned an empty response.")
++    }
++    return content.trim()
++  }
++
++  private fun callAnthropic(config: DirectApiConfig, prompt: String): String {
++    val base = config.baseUrl.trim().trimEnd('/')
++    val url = "$base/v1/messages"
++    val body =
++      JSONObject()
++        .put("model", config.model.trim())
++        .put("max_tokens", 2048)
++        .put(
++          "messages",
++          JSONArray().put(JSONObject().put("role", "user").put("content", prompt)),
++        )
++        .toString()
++
++    val request =
++      Request.Builder()
++        .url(url)
++        .header("x-api-key", config.apiKey.trim())
++        .header("anthropic-version", "2023-06-01")
++        .header("Content-Type", "application/json")
++        .post(body.toRequestBody(JSON))
++        .build()
++
++    val json = execute(request)
++    val blocks = json.optJSONArray("content")
++    val text = StringBuilder()
++    if (blocks != null) {
++      for (i in 0 until blocks.length()) {
++        text.append(blocks.optJSONObject(i)?.optString("text").orEmpty())
++      }
++    }
++    if (text.isBlank()) {
++      throw DirectApiException(errorMessageFrom(json) ?: "Claude returned an empty response.")
++    }
++    return text.toString().trim()
++  }
++
++  private fun execute(request: Request): JSONObject {
++    client.newCall(request).execute().use { response ->
++      val raw = response.body?.string().orEmpty()
++      if (!response.isSuccessful) {
++        val detail = runCatching { errorMessageFrom(JSONObject(raw)) }.getOrNull()
++        throw DirectApiException(
++          "HTTP ${response.code}" + (detail?.let { ": $it" } ?: raw.take(200).ifBlank { "" })
++        )
++      }
++      return runCatching { JSONObject(raw) }
++        .getOrElse { throw DirectApiException("The provider returned invalid JSON.") }
++    }
++  }
++
++  private fun errorMessageFrom(json: JSONObject): String? {
++    json.optJSONObject("error")?.let { error ->
++      error.optString("message").takeIf { it.isNotBlank() }?.let { return it }
++    }
++    json.optString("message").takeIf { it.isNotBlank() }?.let { return it }
++    return null
++  }
++}
++
++class DirectApiException(message: String) : Exception(message)
+diff --git a/app/src/main/java/com/example/model/ApiProviders.kt b/app/src/main/java/com/example/model/ApiProviders.kt
+new file mode 100644
+index 0000000..97eab95
+--- /dev/null
++++ b/app/src/main/java/com/example/model/ApiProviders.kt
+@@ -0,0 +1,99 @@
++package com.example.model
++
++/** Wire format used by a provider's chat API. */
++enum class ApiStyle {
++  GEMINI,
++  OPENAI,
++  ANTHROPIC,
++}
++
++/**
++ * Providers a user can add with their own API key.
++ * CUSTOM covers any OpenAI-compatible endpoint (Groq, DeepSeek, Together, local servers, ...).
++ */
++enum class ApiProvider(
++  val id: String,
++  val label: String,
++  val defaultModel: String,
++  val defaultBaseUrl: String,
++  val style: ApiStyle,
++  val brand: ModelBrand,
++) {
++  GEMINI(
++    id = "gemini",
++    label = "Google Gemini",
++    defaultModel = "gemini-2.5-flash",
++    defaultBaseUrl = "https://generativelanguage.googleapis.com",
++    style = ApiStyle.GEMINI,
++    brand = ModelBrand.GOOGLE,
++  ),
++  OPENAI(
++    id = "openai",
++    label = "OpenAI",
++    defaultModel = "gpt-4o-mini",
++    defaultBaseUrl = "https://api.openai.com",
++    style = ApiStyle.OPENAI,
++    brand = ModelBrand.OPENAI,
++  ),
++  ANTHROPIC(
++    id = "anthropic",
++    label = "Anthropic Claude",
++    defaultModel = "claude-sonnet-4-5",
++    defaultBaseUrl = "https://api.anthropic.com",
++    style = ApiStyle.ANTHROPIC,
++    brand = ModelBrand.ANTHROPIC,
++  ),
++  OPENROUTER(
++    id = "openrouter",
++    label = "OpenRouter",
++    defaultModel = "openai/gpt-4o-mini",
++    defaultBaseUrl = "https://openrouter.ai/api",
++    style = ApiStyle.OPENAI,
++    brand = ModelBrand.OPENAI,
++  ),
++  CUSTOM(
++    id = "custom",
++    label = "Custom (OpenAI-compatible)",
++    defaultModel = "",
++    defaultBaseUrl = "",
++    style = ApiStyle.OPENAI,
++    brand = ModelBrand.OPENAI,
++  ),
++  ;
++
++  companion object {
++    fun fromId(id: String?): ApiProvider? = entries.firstOrNull { it.id == id }
++  }
++}
++
++const val DIRECT_API_PREFIX = "api:"
++
++data class DirectApiConfig(
++  val provider: ApiProvider,
++  val apiKey: String,
++  val model: String,
++  val baseUrl: String,
++) {
++  val isUsable: Boolean
++    get() = apiKey.isNotBlank() && model.isNotBlank() && baseUrl.isNotBlank()
++}
++
++object DirectApiCatalog {
++  fun isDirectApiModel(modelId: String): Boolean = modelId.startsWith(DIRECT_API_PREFIX)
++
++  fun modelIdFor(providerId: String, model: String): String =
++    DIRECT_API_PREFIX + providerId + ":" + model
++
++  fun toArenaModel(config: DirectApiConfig): ArenaModel =
++    ArenaModel(
++      id = modelIdFor(config.provider.id, config.model),
++      name = config.model,
++      provider = "${config.provider.label} · your key",
++      brand = config.provider.brand,
++      filterTabs = setOf(ModelFilterTab.TEXT),
++      capabilities = setOf(ModelCapability.BATTLE),
++      eloScore = 1500,
++      badge = "Your API",
++      contextWindow = "Provider",
++    )
++}
+diff --git a/app/src/main/java/com/example/ui/BeeAiAppScreen.kt b/app/src/main/java/com/example/ui/BeeAiAppScreen.kt
+index 1fc8815..ae923cf 100644
+--- a/app/src/main/java/com/example/ui/BeeAiAppScreen.kt
++++ b/app/src/main/java/com/example/ui/BeeAiAppScreen.kt
+@@ -47,6 +47,7 @@ import androidx.core.content.ContextCompat
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.example.ui.components.AdaptiveIconMaskPreviewDialog
+ import com.example.ui.components.AiOrbView
++import com.example.ui.components.ApiKeyDialog
+ import com.example.ui.components.ArenaLeaderboardSheet
+ import com.example.ui.components.ArenaLoginWebViewDialog
+ import com.example.ui.components.AttachmentOptionsBottomSheet
+@@ -343,14 +344,30 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
+     if (uiState.isSettingsOpen) {
+       SettingsDialog(
+         isDarkTheme = uiState.isDarkTheme,
++        hasApiKey = uiState.apiKey.isNotBlank(),
+         onToggleTheme = { viewModel.toggleTheme(it) },
+         onNewChat = { viewModel.startNewChat() },
+         onConnectArena = { viewModel.openArenaLogin() },
++        onOpenApiKeys = { viewModel.setApiKeyDialogOpen(true) },
+         onOpenIconPreviews = { viewModel.setIconPreviewOpen(true) },
+         onDismiss = { viewModel.setSettingsOpen(false) },
+       )
+     }
+ 
++    if (uiState.isApiKeyOpen) {
++      ApiKeyDialog(
++        initialProviderId = uiState.apiProviderId,
++        initialApiKey = uiState.apiKey,
++        initialModel = uiState.apiModel,
++        initialBaseUrl = uiState.apiBaseUrl,
++        onSave = { providerId, key, model, baseUrl ->
++          viewModel.saveApiConfig(providerId, key, model, baseUrl)
++        },
++        onClear = { viewModel.clearApiConfig() },
++        onDismiss = { viewModel.setApiKeyDialogOpen(false) },
++      )
++    }
++
+     if (uiState.isIconPreviewOpen) {
+       AdaptiveIconMaskPreviewDialog(
+         onDismiss = { viewModel.setIconPreviewOpen(false) }
+diff --git a/app/src/main/java/com/example/ui/components/ApiKeyDialog.kt b/app/src/main/java/com/example/ui/components/ApiKeyDialog.kt
+new file mode 100644
+index 0000000..dab015e
+--- /dev/null
++++ b/app/src/main/java/com/example/ui/components/ApiKeyDialog.kt
+@@ -0,0 +1,231 @@
++package com.example.ui.components
++
++import androidx.compose.foundation.BorderStroke
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.ExperimentalLayoutApi
++import androidx.compose.foundation.layout.FlowRow
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.foundation.text.KeyboardOptions
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.rounded.Close
++import androidx.compose.material.icons.rounded.Key
++import androidx.compose.material3.Button
++import androidx.compose.material3.ButtonDefaults
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.OutlinedTextFieldDefaults
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.platform.testTag
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.input.KeyboardType
++import androidx.compose.ui.text.input.PasswordVisualTransformation
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.window.Dialog
++import com.example.model.ApiProvider
++import com.example.ui.theme.EmeraldConnected
++import com.example.ui.theme.LocalBeeAiColors
++
++/**
++ * Lets the user add an API key for another AI provider.
++ * The key is kept in app preferences on this device and is only sent to the chosen provider.
++ */
++@OptIn(ExperimentalLayoutApi::class)
++@Composable
++fun ApiKeyDialog(
++  initialProviderId: String,
++  initialApiKey: String,
++  initialModel: String,
++  initialBaseUrl: String,
++  onSave: (providerId: String, apiKey: String, model: String, baseUrl: String) -> Unit,
++  onClear: () -> Unit,
++  onDismiss: () -> Unit,
++) {
++  val colors = LocalBeeAiColors.current
++  val startProvider = ApiProvider.fromId(initialProviderId) ?: ApiProvider.GEMINI
++  var provider by remember { mutableStateOf(startProvider) }
++  var apiKey by remember { mutableStateOf(initialApiKey) }
++  var model by remember { mutableStateOf(initialModel.ifBlank { startProvider.defaultModel }) }
++  var baseUrl by remember { mutableStateOf(initialBaseUrl.ifBlank { startProvider.defaultBaseUrl }) }
++
++  fun selectProvider(next: ApiProvider) {
++    if (next == provider) return
++    if (model.isBlank() || model == provider.defaultModel) model = next.defaultModel
++    if (baseUrl.isBlank() || baseUrl == provider.defaultBaseUrl) baseUrl = next.defaultBaseUrl
++    provider = next
++  }
++
++  val canSave = apiKey.isNotBlank() && model.isNotBlank() && baseUrl.isNotBlank()
++
++  Dialog(onDismissRequest = onDismiss) {
++    FrostedGlassCard(shape = RoundedCornerShape(28.dp), elevation = 16.dp) {
++      Column(
++        modifier =
++          Modifier.fillMaxWidth()
++            .heightIn(max = 560.dp)
++            .verticalScroll(rememberScrollState())
++            .padding(20.dp),
++        verticalArrangement = Arrangement.spacedBy(12.dp),
++      ) {
++        Row(
++          modifier = Modifier.fillMaxWidth(),
++          verticalAlignment = Alignment.CenterVertically,
++          horizontalArrangement = Arrangement.SpaceBetween,
++        ) {
++          Row(
++            verticalAlignment = Alignment.CenterVertically,
++            horizontalArrangement = Arrangement.spacedBy(8.dp),
++          ) {
++            Icon(
++              imageVector = Icons.Rounded.Key,
++              contentDescription = null,
++              tint = colors.primaryAccent,
++            )
++            Text(
++              text = "Add your AI API key",
++              style = MaterialTheme.typography.titleLarge,
++              color = colors.textPrimary,
++            )
++          }
++          IconButton(onClick = onDismiss) {
++            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = colors.textSecondary)
++          }
++        }
++
++        Text(
++          text =
++            "Chat with another AI provider using your own key. Prompts go straight to that provider. The key stays on this device.",
++          style = MaterialTheme.typography.bodySmall,
++          color = colors.textSecondary,
++        )
++
++        Text(
++          text = "Provider",
++          style = MaterialTheme.typography.labelLarge,
++          color = colors.textPrimary,
++        )
++
++        FlowRow(
++          modifier = Modifier.fillMaxWidth(),
++          horizontalArrangement = Arrangement.spacedBy(8.dp),
++          verticalArrangement = Arrangement.spacedBy(8.dp),
++        ) {
++          ApiProvider.entries.forEach { candidate ->
++            val active = candidate == provider
++            Surface(
++              onClick = { selectProvider(candidate) },
++              shape = RoundedCornerShape(999.dp),
++              color = if (active) colors.primaryAccent.copy(alpha = 0.16f) else colors.glassSurface,
++              border =
++                BorderStroke(
++                  1.dp,
++                  if (active) colors.primaryAccent else colors.glassBorder,
++                ),
++              modifier = Modifier.testTag("api_provider_${candidate.id}"),
++            ) {
++              Text(
++                text = candidate.label,
++                style = MaterialTheme.typography.labelMedium,
++                color = if (active) colors.primaryAccent else colors.textPrimary,
++                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
++              )
++            }
++          }
++        }
++
++        OutlinedTextField(
++          value = model,
++          onValueChange = { model = it },
++          label = { Text("Model name") },
++          placeholder = { Text(provider.defaultModel.ifBlank { "model-name" }) },
++          singleLine = true,
++          shape = RoundedCornerShape(16.dp),
++          colors = fieldColors(),
++          modifier = Modifier.fillMaxWidth().testTag("api_model_input"),
++        )
++
++        OutlinedTextField(
++          value = apiKey,
++          onValueChange = { apiKey = it },
++          label = { Text("API key") },
++          singleLine = true,
++          visualTransformation = PasswordVisualTransformation(),
++          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
++          shape = RoundedCornerShape(16.dp),
++          colors = fieldColors(),
++          modifier = Modifier.fillMaxWidth().testTag("api_key_input"),
++        )
++
++        OutlinedTextField(
++          value = baseUrl,
++          onValueChange = { baseUrl = it },
++          label = { Text("Base URL") },
++          singleLine = true,
++          shape = RoundedCornerShape(16.dp),
++          colors = fieldColors(),
++          modifier = Modifier.fillMaxWidth().testTag("api_base_url_input"),
++        )
++
++        Text(
++          text =
++            when (provider) {
++              ApiProvider.GEMINI -> "Get a key at aistudio.google.com. Model example: gemini-2.5-flash"
++              ApiProvider.OPENAI -> "Get a key at platform.openai.com. Model example: gpt-4o-mini"
++              ApiProvider.ANTHROPIC -> "Get a key at console.anthropic.com. Model example: claude-sonnet-4-5"
++              ApiProvider.OPENROUTER -> "OpenRouter uses one key for many models. Model example: openai/gpt-4o-mini"
++              ApiProvider.CUSTOM -> "Works with any OpenAI-compatible server. Set the base URL and the exact model name."
++            },
++          style = MaterialTheme.typography.bodySmall,
++          color = colors.textSecondary,
++        )
++
++        Row(
++          modifier = Modifier.fillMaxWidth(),
++          verticalAlignment = Alignment.CenterVertically,
++          horizontalArrangement = Arrangement.spacedBy(8.dp),
++        ) {
++          Button(
++            onClick = { onSave(provider.id, apiKey, model, baseUrl) },
++            enabled = canSave,
++            shape = RoundedCornerShape(16.dp),
++            colors = ButtonDefaults.buttonColors(containerColor = colors.primaryAccent),
++            modifier = Modifier.weight(1f).testTag("api_key_save"),
++          ) {
++            Text("Save key", color = Color.White, fontWeight = FontWeight.SemiBold)
++          }
++          TextButton(
++            onClick = onClear,
++            enabled = initialApiKey.isNotBlank(),
++            modifier = Modifier.testTag("api_key_clear"),
++          ) {
++            Text("Remove key", color = if (initialApiKey.isNotBlank()) EmeraldConnected else colors.textSecondary)
++          }
++        }
++      }
++    }
++  }
++}
++
++@Composable
++private fun fieldColors() = OutlinedTextFieldDefaults.colors(
++  focusedBorderColor = LocalBeeAiColors.current.primaryAccent,
++  unfocusedBorderColor = LocalBeeAiColors.current.glassBorder,
++)
+diff --git a/app/src/main/java/com/example/ui/components/BeeAiDrawerAndDialogs.kt b/app/src/main/java/com/example/ui/components/BeeAiDrawerAndDialogs.kt
+index 2020de2..a31e784 100644
+--- a/app/src/main/java/com/example/ui/components/BeeAiDrawerAndDialogs.kt
++++ b/app/src/main/java/com/example/ui/components/BeeAiDrawerAndDialogs.kt
+@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
+ import androidx.compose.material.icons.rounded.Download
+ import androidx.compose.material.icons.rounded.EmojiEvents
+ import androidx.compose.material.icons.rounded.History
++import androidx.compose.material.icons.rounded.Key
+ import androidx.compose.material.icons.rounded.LightMode
+ import androidx.compose.material.icons.rounded.Login
+ import androidx.compose.material.icons.rounded.Refresh
+@@ -311,9 +312,11 @@ fun BeeAiDrawerContent(
+ @Composable
+ fun SettingsDialog(
+   isDarkTheme: Boolean,
++  hasApiKey: Boolean = false,
+   onToggleTheme: (Boolean) -> Unit,
+   onNewChat: () -> Unit,
+   onConnectArena: () -> Unit,
++  onOpenApiKeys: () -> Unit = {},
+   onOpenIconPreviews: () -> Unit,
+   onDismiss: () -> Unit,
+ ) {
+@@ -387,6 +390,37 @@ fun SettingsDialog(
+           }
+         }
+ 
++        Surface(
++          onClick = {
++            onDismiss()
++            onOpenApiKeys()
++          },
++          shape = RoundedCornerShape(16.dp),
++          color = colors.glassSurface,
++          border = BorderStroke(1.dp, colors.glassBorder),
++          modifier = Modifier.fillMaxWidth().testTag("settings_api_keys"),
++        ) {
++          Row(
++            modifier = Modifier.padding(14.dp),
++            verticalAlignment = Alignment.CenterVertically,
++            horizontalArrangement = Arrangement.spacedBy(10.dp),
++          ) {
++            Icon(Icons.Rounded.Key, contentDescription = null, tint = colors.primaryAccent)
++            Column {
++              Text(
++                "Add your AI API key",
++                style = MaterialTheme.typography.titleMedium,
++                color = colors.textPrimary,
++              )
++              Text(
++                if (hasApiKey) "A key is saved on this device" else "Gemini, OpenAI, Claude, OpenRouter or a custom server",
++                style = MaterialTheme.typography.labelMedium,
++                color = colors.textSecondary,
++              )
++            }
++          }
++        }
++
+         Surface(
+           onClick = {
+             onDismiss()
+diff --git a/app/src/main/java/com/example/viewmodel/BeeAiViewModel.kt b/app/src/main/java/com/example/viewmodel/BeeAiViewModel.kt
+index 0fb3696..93ea4f7 100644
+--- a/app/src/main/java/com/example/viewmodel/BeeAiViewModel.kt
++++ b/app/src/main/java/com/example/viewmodel/BeeAiViewModel.kt
+@@ -11,13 +11,17 @@ import com.example.data.local.BeeAiPreferences
+ import com.example.data.local.ConversationEntity
+ import com.example.data.local.MessageEntity
+ import com.example.data.local.PreferencesRepository
++import com.example.data.remote.DirectApiClient
+ import com.example.data.repository.ChatRepository
++import com.example.model.ApiProvider
+ import com.example.model.ArenaCatalog
+ import com.example.model.ArenaModel
+ import com.example.model.AttachmentItem
+ import com.example.model.BattleVote
+ import com.example.model.ChatMode
+ import com.example.model.ConnectionStatus
++import com.example.model.DirectApiCatalog
++import com.example.model.DirectApiConfig
+ import com.example.model.MessageRole
+ import com.example.model.Modality
+ import com.example.model.ModelFilterTab
+@@ -66,6 +70,11 @@ data class BeeAiUiState(
+   val zoomedMediaUrl: String? = null,
+   val previewHtmlCode: String? = null,
+   val snackbarMessage: String? = null,
++  val isApiKeyOpen: Boolean = false,
++  val apiProviderId: String = "",
++  val apiKey: String = "",
++  val apiModel: String = "",
++  val apiBaseUrl: String = "",
+ ) {
+   val primaryModel: ArenaModel
+     get() = availableModels.firstOrNull { it.id == primaryModelId } ?: availableModels.first()
+@@ -154,7 +163,12 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+           secondaryModelId = prefs.secondaryModelId,
+           arenaAccountConnected = prefs.arenaAccountConnected,
+           connectionStatus = conn,
+-          availableModels = models,
++          availableModels = withDirectApiModel(models, prefs),
++          apiProviderId = prefs.apiProviderId,
++          apiKey = prefs.apiKey,
++          apiModel = prefs.apiModel,
++          apiBaseUrl = prefs.apiBaseUrl,
++          isApiKeyOpen = draft.isApiKeyOpen,
+           conversations = convs,
+           activeConversationId = convId,
+           messages = msgs,
+@@ -187,6 +201,19 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+         initialValue = BeeAiUiState(),
+       )
+ 
++  private fun withDirectApiModel(
++    models: List<ArenaModel>,
++    prefs: BeeAiPreferences,
++  ): List<ArenaModel> {
++    val provider = ApiProvider.fromId(prefs.apiProviderId) ?: ApiProvider.GEMINI
++    val config = DirectApiConfig(provider, prefs.apiKey, prefs.apiModel, prefs.apiBaseUrl)
++    if (!prefs.hasApiKey || !config.isUsable) {
++      return models.filterNot { DirectApiCatalog.isDirectApiModel(it.id) }
++    }
++    val directModel = DirectApiCatalog.toArenaModel(config)
++    return models.filterNot { DirectApiCatalog.isDirectApiModel(it.id) } + directModel
++  }
++
+   fun updatePromptText(text: String) {
+     val atIndex = text.lastIndexOf('@')
+     val mention =
+@@ -209,7 +236,9 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+       prefsRepo.setSelectedModels(model.id, state.secondaryModelId)
+       prefsRepo.setChatMode(ChatMode.DIRECT)
+     }
+-    bridge.syncSelectionToWeb(state.modality, model)
++    if (!DirectApiCatalog.isDirectApiModel(model.id)) {
++      bridge.syncSelectionToWeb(state.modality, model)
++    }
+     draftState.value =
+       draftState.value.copy(
+         promptText = updatedPrompt,
+@@ -241,7 +270,9 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+       prefsRepo.setSelectedModels(model.id, state.secondaryModelId)
+       prefsRepo.setChatMode(ChatMode.DIRECT)
+     }
+-    bridge.syncSelectionToWeb(state.modality, model)
++    if (!DirectApiCatalog.isDirectApiModel(model.id)) {
++      bridge.syncSelectionToWeb(state.modality, model)
++    }
+   }
+ 
+   fun toggleViewMore() {
+@@ -462,6 +493,11 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+         isStreaming = true,
+       )
+ 
++      if (DirectApiCatalog.isDirectApiModel(modelForTurn.id)) {
++        runDirectApiTurn(state, msgAId, finalPrompt)
++        return@launch
++      }
++
+       bridge.sendPrompt(
+         chatMode = ChatMode.DIRECT,
+         modality = state.modality,
+@@ -473,6 +509,40 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+     }
+   }
+ 
++  /** Sends the prompt straight to the provider whose API key the user saved. */
++  private suspend fun runDirectApiTurn(
++    state: BeeAiUiState,
++    messageId: String,
++    prompt: String,
++  ) {
++    val provider = ApiProvider.fromId(state.apiProviderId) ?: ApiProvider.GEMINI
++    val config = DirectApiConfig(provider, state.apiKey, state.apiModel, state.apiBaseUrl)
++    DirectApiClient.complete(config, prompt).fold(
++      onSuccess = { reply ->
++        chatRepo.updateStreamingMessage(
++          id = messageId,
++          content = reply.ifBlank { "(The provider returned an empty reply.)" },
++          mediaUrl = "",
++          mediaType = "",
++          isStreaming = false,
++        )
++        draftState.value = draftState.value.copy(isStreaming = false)
++      },
++      onFailure = { error ->
++        val reason = error.message ?: "Unknown error"
++        chatRepo.updateStreamingMessage(
++          id = messageId,
++          content = "API error: $reason",
++          mediaUrl = "",
++          mediaType = "",
++          isStreaming = false,
++        )
++        draftState.value =
++          draftState.value.copy(isStreaming = false, snackbarMessage = "API error: $reason")
++      },
++    )
++  }
++
+   // ব্যবহারকারী উত্তর থামালে বর্তমান কনটেন্ট ও মিডিয়া অক্ষত রেখে স্ট্রিমিং বন্ধ করা হয়।
+   fun stopStreaming() {
+     bridge.stopGeneration()
+@@ -571,6 +641,47 @@ class BeeAiViewModel(application: Application) : AndroidViewModel(application) {
+     draftState.value = draftState.value.copy(isSettingsOpen = open)
+   }
+ 
++  fun setApiKeyDialogOpen(open: Boolean) {
++    draftState.value = draftState.value.copy(isApiKeyOpen = open)
++  }
++
++  fun saveApiConfig(providerId: String, apiKey: String, model: String, baseUrl: String) {
++    val provider = ApiProvider.fromId(providerId) ?: ApiProvider.GEMINI
++    val cleanKey = apiKey.trim()
++    val cleanModel = model.trim()
++    val cleanBase = baseUrl.trim().ifBlank { provider.defaultBaseUrl }
++    if (cleanKey.isEmpty()) {
++      clearApiConfig()
++      return
++    }
++    if (cleanModel.isEmpty()) {
++      draftState.value =
++        draftState.value.copy(snackbarMessage = "Enter a model name for ${provider.label}.")
++      return
++    }
++    viewModelScope.launch {
++      prefsRepo.setApiConfig(provider.id, cleanKey, cleanModel, cleanBase)
++      prefsRepo.setSelectedModels(
++        DirectApiCatalog.modelIdFor(provider.id, cleanModel),
++        uiState.value.secondaryModelId,
++      )
++      draftState.value =
++        draftState.value.copy(
++          isApiKeyOpen = false,
++          snackbarMessage = "Using ${provider.label} with your key",
++        )
++    }
++  }
++
++  fun clearApiConfig() {
++    viewModelScope.launch {
++      prefsRepo.clearApiConfig()
++      prefsRepo.setSelectedModels(ArenaCatalog.MAX_ROUTER_ID, uiState.value.secondaryModelId)
++      draftState.value =
++        draftState.value.copy(isApiKeyOpen = false, snackbarMessage = "API key removed")
++    }
++  }
++
+   fun openArenaLogin() {
+     draftState.value = draftState.value.copy(isArenaLoginOpen = true)
+   }
+@@ -635,6 +746,7 @@ private data class DraftOverlayState(
+   val isLeaderboardOpen: Boolean = false,
+   val isSettingsOpen: Boolean = false,
+   val isArenaLoginOpen: Boolean = false,
++  val isApiKeyOpen: Boolean = false,
+   val isIconPreviewOpen: Boolean = false,
+   val zoomedMediaUrl: String? = null,
+   val previewHtmlCode: String? = null,

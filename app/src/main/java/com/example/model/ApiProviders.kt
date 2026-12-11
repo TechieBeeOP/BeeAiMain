@@ -1,0 +1,99 @@
+package com.example.model
+
+/** Wire format used by a provider's chat API. */
+enum class ApiStyle {
+  GEMINI,
+  OPENAI,
+  ANTHROPIC,
+}
+
+/**
+ * Providers a user can add with their own API key.
+ * CUSTOM covers any OpenAI-compatible endpoint (Groq, DeepSeek, Together, local servers, ...).
+ */
+enum class ApiProvider(
+  val id: String,
+  val label: String,
+  val defaultModel: String,
+  val defaultBaseUrl: String,
+  val style: ApiStyle,
+  val brand: ModelBrand,
+) {
+  GEMINI(
+    id = "gemini",
+    label = "Google Gemini",
+    defaultModel = "gemini-2.5-flash",
+    defaultBaseUrl = "https://generativelanguage.googleapis.com",
+    style = ApiStyle.GEMINI,
+    brand = ModelBrand.GOOGLE,
+  ),
+  OPENAI(
+    id = "openai",
+    label = "OpenAI",
+    defaultModel = "gpt-4o-mini",
+    defaultBaseUrl = "https://api.openai.com",
+    style = ApiStyle.OPENAI,
+    brand = ModelBrand.OPENAI,
+  ),
+  ANTHROPIC(
+    id = "anthropic",
+    label = "Anthropic Claude",
+    defaultModel = "claude-sonnet-4-5",
+    defaultBaseUrl = "https://api.anthropic.com",
+    style = ApiStyle.ANTHROPIC,
+    brand = ModelBrand.ANTHROPIC,
+  ),
+  OPENROUTER(
+    id = "openrouter",
+    label = "OpenRouter",
+    defaultModel = "openai/gpt-4o-mini",
+    defaultBaseUrl = "https://openrouter.ai/api",
+    style = ApiStyle.OPENAI,
+    brand = ModelBrand.OPENAI,
+  ),
+  CUSTOM(
+    id = "custom",
+    label = "Custom (OpenAI-compatible)",
+    defaultModel = "",
+    defaultBaseUrl = "",
+    style = ApiStyle.OPENAI,
+    brand = ModelBrand.OPENAI,
+  ),
+  ;
+
+  companion object {
+    fun fromId(id: String?): ApiProvider? = entries.firstOrNull { it.id == id }
+  }
+}
+
+const val DIRECT_API_PREFIX = "api:"
+
+data class DirectApiConfig(
+  val provider: ApiProvider,
+  val apiKey: String,
+  val model: String,
+  val baseUrl: String,
+) {
+  val isUsable: Boolean
+    get() = apiKey.isNotBlank() && model.isNotBlank() && baseUrl.isNotBlank()
+}
+
+object DirectApiCatalog {
+  fun isDirectApiModel(modelId: String): Boolean = modelId.startsWith(DIRECT_API_PREFIX)
+
+  fun modelIdFor(providerId: String, model: String): String =
+    DIRECT_API_PREFIX + providerId + ":" + model
+
+  fun toAiModel(config: DirectApiConfig): AiModel =
+    AiModel(
+      id = modelIdFor(config.provider.id, config.model),
+      name = config.model,
+      provider = "${config.provider.label} · your key",
+      brand = config.provider.brand,
+      filterTabs = setOf(ModelFilterTab.TEXT),
+      capabilities = emptySet(),
+      eloScore = 1500,
+      badge = "Your API",
+      contextWindow = "Provider",
+    )
+}
