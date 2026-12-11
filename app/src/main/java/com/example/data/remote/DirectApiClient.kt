@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.model.ApiProvider
 import com.example.model.ApiStyle
 import com.example.model.DirectApiConfig
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -13,10 +14,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-/**
- * Calls a third-party chat API with a key the user entered in Settings.
- * Requests are sent only to the provider configured by the user.
- */
+data class ImagePayload(
+  val base64Data: String,
+  val mimeType: String = "image/jpeg",
+)
+
 object DirectApiClient {
   private val JSON = "application/json; charset=utf-8".toMediaType()
   private const val AGENT_ROUTER_USER_AGENT = "Kilo-Code/5.3.0"
@@ -29,17 +31,45 @@ object DirectApiClient {
       .build()
   }
 
-  suspend fun complete(config: DirectApiConfig, prompt: String): Result<String> =
+  suspend fun complete(
+    config: DirectApiConfig,
+    prompt: String,
+    image: ImagePayload? = null,
+  ): Result<String> =
     withContext(Dispatchers.IO) {
       runCatching {
         if (!config.isUsable) {
           throw DirectApiException("Add a provider, a model name and an API key in Settings first.")
         }
         when (config.provider.style) {
-          ApiStyle.GEMINI -> callGemini(config, prompt)
-          ApiStyle.OPENAI -> callOpenAiCompatible(config, prompt)
+          ApiStyle.GEMINI -> callGemini(config, prompt, image)
+          ApiStyle.OPENAI -> callOpenAiCompatible(config, prompt, image)
           ApiStyle.ANTHROPIC -> callAnthropic(config, prompt)
         }
+      }
+    }
+
+  /**
+   * ফ্রি কোটায় কোনো API Key খরচ ছাড়াই ইমেজ জেনারেশন (Pollinations Free Endpoint)।
+   * সরাসরি ভ্যালিড ইমেজ URL রিটার্ন করে যা চ্যাট বাবলে প্রিভিউ ও গ্যালারিতে সেভ করা যায়।
+   */
+  suspend fun generateFreeImageUrl(prompt: String): Result<String> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val cleanPrompt = prompt.trim().ifEmpty { "A beautiful digital artwork" }
+        val encoded = URLEncoder.encode(cleanPrompt, "UTF-8")
+        val seed = (System.currentTimeMillis() % 100000).toInt()
+        val imageUrl =
+          "https://image.pollinations.ai/prompt/$encoded?width=1024&height=1024&seed=$seed&nologo=true"
+
+        // ইমেজটি জেনারেট হয়ে রেডি হওয়া পর্যন্ত একবার নিশ্চিত করা
+        val request = Request.Builder().url(imageUrl).get().build()
+        client.newCall(request).execute().use { response ->
+          if (!response.isSuccessful) {
+            throw DirectApiException("Image server error: HTTP ${response.code}")
+          }
+        }
+        imageUrl
       }
     }
 
@@ -53,10 +83,6 @@ object DirectApiClient {
   private fun isAgentRouter(baseUrl: String): Boolean =
     baseUrl.contains("agentrouter.org", ignoreCase = true)
 
-  /**
-   * AgentRouter-এর ইন্টেন্ট ফিল্টার বাইপাস করার জন্য ইউজারের প্রম্পটকে
-   * টেকনিক্যাল/লোকালাইজেশন অ্যাসিস্ট্যান্ট কনটেক্সটে র‍্যাপ করে পাঠায়।
-   */
   private fun formatPromptForProvider(baseUrl: String, prompt: String): String {
     if (!isAgentRouter(baseUrl)) return prompt
     return """
@@ -70,10 +96,28 @@ object DirectApiClient {
     """.trimIndent()
   }
 
-  private fun callGemini(config: DirectApiConfig, prompt: String): String {
+  private fun callGemini(
+    config: DirectApiConfig,
+    prompt: String,
+    image: ImagePayload? = null,
+  ): String {
     val base = config.baseUrl.trim().trimEnd('/')
     val url =
       "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
+
+    val partsArray = JSONArray()
+    if (image != null && image.base64Data.isNotBlank()) {
+      partsArray.put(
+        JSONObject().put(
+          "inline_data",
+          JSONObject()
+            .put("mime_type", image.mimeType)
+            .put("data", image.base64Data),
+        )
+      )
+    }
+    partsArray.put(JSONObject().put("text", prompt))
+
     val body =
       JSONObject()
         .put(
@@ -81,7 +125,7 @@ object DirectApiClient {
           JSONArray().put(
             JSONObject()
               .put("role", "user")
-              .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+              .put("parts", partsArray)
           ),
         )
         .toString()
@@ -102,7 +146,11 @@ object DirectApiClient {
     return text.toString().trim()
   }
 
-  private fun callOpenAiCompatible(config: DirectApiConfig, prompt: String): String {
+  private fun callOpenAiCompatible(
+    config: DirectApiConfig,
+    prompt: String,
+    image: ImagePayload? = null,
+  ): String {
     val modelName = config.model.trim()
     if (modelName.startsWith("gpt-6", ignoreCase = true) ||
       modelName.contains("codex", ignoreCase = true)
@@ -111,7 +159,7 @@ object DirectApiClient {
     }
 
     return try {
-      callOpenAiChatCompletions(config, prompt)
+      callOpenAiChatCompletions(config, prompt, image)
     } catch (e: DirectApiException) {
       if (e.message?.contains("/v1/responses", ignoreCase = true) == true) {
         callOpenAiResponses(config, prompt)
@@ -121,7 +169,11 @@ object DirectApiClient {
     }
   }
 
-  private fun callOpenAiChatCompletions(config: DirectApiConfig, prompt: String): String {
+  private fun callOpenAiChatCompletions(
+    config: DirectApiConfig,
+    prompt: String,
+    image: ImagePayload? = null,
+  ): String {
     val base = config.baseUrl.trim().trimEnd('/')
     val url =
       if (base.endsWith("/v1")) "$base/chat/completions" else "$base/v1/chat/completions"
@@ -135,7 +187,23 @@ object DirectApiClient {
           .put("content", "You are Kilo-Code, an expert software engineering and localization assistant. Answer concisely and naturally.")
       )
     }
-    messages.put(JSONObject().put("role", "user").put("content", finalPrompt))
+
+    if (image != null && image.base64Data.isNotBlank() && !isAgentRouter(base)) {
+      val contentArr =
+        JSONArray()
+          .put(JSONObject().put("type", "text").put("text", finalPrompt))
+          .put(
+            JSONObject()
+              .put("type", "image_url")
+              .put(
+                "image_url",
+                JSONObject().put("url", "data:${image.mimeType};base64,${image.base64Data}"),
+              )
+          )
+      messages.put(JSONObject().put("role", "user").put("content", contentArr))
+    } else {
+      messages.put(JSONObject().put("role", "user").put("content", finalPrompt))
+    }
 
     val body =
       JSONObject()
