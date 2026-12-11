@@ -62,16 +62,42 @@ object DirectApiClient {
       }
     }
 
+  /**
+   * Supports passing token and accountId directly, or combined in rawTokenOrCombined
+   * as "<TOKEN>:<ACCOUNT_ID>" or "<TOKEN>|<ACCOUNT_ID>".
+   */
   suspend fun generateCloudflareFluxImage(
     prompt: String,
     seed: Int = Random.nextInt(1, Int.MAX_VALUE),
-    accountId: String = DEFAULT_CLOUDFLARE_ACCOUNT_ID,
-    apiToken: String = DEFAULT_CLOUDFLARE_API_TOKEN,
+    accountId: String = "",
+    apiToken: String = "",
   ): Result<ImagePayload> =
     withContext(Dispatchers.IO) {
       runCatching {
-        val cleanAccountId = accountId.trim().ifBlank { DEFAULT_CLOUDFLARE_ACCOUNT_ID }
-        val cleanToken = apiToken.trim().ifBlank { DEFAULT_CLOUDFLARE_API_TOKEN }
+        val rawTokenInput = apiToken.trim().ifBlank { DEFAULT_CLOUDFLARE_API_TOKEN }
+        val rawAccountInput = accountId.trim()
+
+        val (parsedToken, parsedAccountId) =
+          when {
+            rawTokenInput.contains("|") -> {
+              val parts = rawTokenInput.split("|", limit = 2)
+              parts[0].trim() to parts.getOrElse(1) { "" }.trim()
+            }
+            rawAccountInput.isBlank() && rawTokenInput.contains(":") && !rawTokenInput.startsWith("http") -> {
+              val parts = rawTokenInput.split(":", limit = 2)
+              parts[0].trim() to parts.getOrElse(1) { "" }.trim()
+            }
+            else -> rawTokenInput to rawAccountInput
+          }
+
+        val cleanAccountId =
+          parsedAccountId
+            .removePrefix("https://api.cloudflare.com/client/v4/accounts/")
+            .substringBefore("/")
+            .trim()
+            .ifBlank { DEFAULT_CLOUDFLARE_ACCOUNT_ID }
+
+        val cleanToken = parsedToken.trim().ifBlank { DEFAULT_CLOUDFLARE_API_TOKEN }
         val cleanPrompt = prompt.trim().ifEmpty { "cyberpunk cat" }
 
         val url =
@@ -99,7 +125,9 @@ object DirectApiClient {
             val detail =
               runCatching { errorMessageFrom(JSONObject(rawText)) }.getOrNull()
                 ?: rawText.take(250).ifBlank { "HTTP ${response.code}" }
-            throw DirectApiException("Cloudflare Flux error (${response.code}):$detail")
+            throw DirectApiException(
+              "Cloudflare Flux error (${response.code}) [acc=${cleanAccountId.take(6)}...]:$detail"
+            )
           }
 
           val contentType = response.header("Content-Type").orEmpty()
