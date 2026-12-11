@@ -90,7 +90,7 @@ object AiModelCatalog {
   val maxRouterModel =
     AiModel(
       id = MAX_ROUTER_ID,
-      name = "Max",
+      name = "BeeMax",
       provider = "Bee Ai Router",
       brand = ModelBrand.MAX,
       filterTabs = setOf(ModelFilterTab.TEXT, ModelFilterTab.CODE, ModelFilterTab.IMAGE, ModelFilterTab.WEB),
@@ -566,5 +566,4 @@ object AiModelCatalog {
       else -> ModelBrand.MAX
     }
   }
-
 }
