@@ -59,6 +59,7 @@ enum class ModelBrand {
   KREA,
   MAI,
   KIMI,
+  CUSTOM_GENERIC,
 }
 
 data class AiModel(
@@ -546,24 +547,24 @@ object AiModelCatalog {
   }
 
   fun inferBrandForId(id: String): ModelBrand {
-    val lower = id.lowercase()
+    val lower = id.lowercase().substringAfterLast('/')
     return when {
       lower == MAX_ROUTER_ID -> ModelBrand.MAX
-      lower.startsWith("gemini") -> ModelBrand.GOOGLE
-      lower.startsWith("claude") -> ModelBrand.ANTHROPIC
-      lower.startsWith("gpt") -> ModelBrand.OPENAI
-      lower.startsWith("deepseek") -> ModelBrand.DEEPSEEK
-      lower.startsWith("qwen") || lower.startsWith("wan") -> ModelBrand.QWEN_WAN
-      lower.startsWith("muse") -> ModelBrand.MUSE
-      lower.startsWith("mimo") -> ModelBrand.MIMO
-      lower.startsWith("glm") -> ModelBrand.GLM
-      lower.startsWith("grok") -> ModelBrand.GROK
-      lower.startsWith("seedream") -> ModelBrand.SEEDREAM
+      lower.contains("gemini") || lower.contains("gemma") -> ModelBrand.GOOGLE
+      lower.contains("claude") -> ModelBrand.ANTHROPIC
+      lower.contains("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4") -> ModelBrand.OPENAI
+      lower.contains("deepseek") -> ModelBrand.DEEPSEEK
+      lower.contains("qwen") || lower.contains("wan") -> ModelBrand.QWEN_WAN
+      lower.contains("muse") -> ModelBrand.MUSE
+      lower.contains("mimo") -> ModelBrand.MIMO
+      lower.contains("glm") -> ModelBrand.GLM
+      lower.contains("grok") -> ModelBrand.GROK
+      lower.contains("seedream") -> ModelBrand.SEEDREAM
       lower.startsWith("uni") -> ModelBrand.UNI
-      lower.startsWith("krea") -> ModelBrand.KREA
-      lower.startsWith("mai") -> ModelBrand.MAI
-      lower.startsWith("kimi") -> ModelBrand.KIMI
-      else -> ModelBrand.MAX
+      lower.contains("krea") -> ModelBrand.KREA
+      lower.contains("mai") -> ModelBrand.MAI
+      lower.contains("kimi") || lower.contains("moonshot") -> ModelBrand.KIMI
+      else -> ModelBrand.CUSTOM_GENERIC
     }
   }
 }
