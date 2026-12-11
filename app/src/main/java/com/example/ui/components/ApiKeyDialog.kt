@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material3.Button
@@ -51,7 +52,7 @@ import com.example.ui.theme.LocalBeeAiColors
 
 /**
  * Multi-provider API Vault Dialog:
- * Saves separate keys, models, and base URLs per provider so switching never overwrites others.
+ * Supports multiple independent Custom (OpenAI-compatible) endpoints alongside built-in providers.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -61,16 +62,29 @@ fun ApiKeyDialog(
   initialModel: String,
   initialBaseUrl: String,
   savedConfigs: Map<String, DirectApiConfig> = emptyMap(),
-  onSave: (providerId: String, apiKey: String, model: String, baseUrl: String) -> Unit,
-  onRemoveProvider: (providerId: String) -> Unit = {},
+  onSave: (slotId: String, apiKey: String, model: String, baseUrl: String) -> Unit,
+  onRemoveProvider: (slotId: String) -> Unit = {},
   onClear: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val colors = LocalBeeAiColors.current
   val startProvider = ApiProvider.fromId(initialProviderId) ?: ApiProvider.GEMINI
-  val startSaved = savedConfigs[startProvider.id]
+  val customConfigs =
+    savedConfigs.values.filter { ApiProvider.isCustomSlot(it.slotId) && it.isUsable }
+
+  val initialSlotId =
+    when {
+      ApiProvider.isCustomSlot(initialProviderId) && savedConfigs.containsKey(initialProviderId) ->
+        initialProviderId
+      startProvider == ApiProvider.CUSTOM ->
+        customConfigs.firstOrNull()?.slotId ?: ApiProvider.newCustomSlotId()
+      else -> startProvider.id
+    }
+
+  val startSaved = savedConfigs[initialSlotId]
 
   var provider by remember { mutableStateOf(startProvider) }
+  var activeSlotId by remember { mutableStateOf(initialSlotId) }
   var apiKey by remember { mutableStateOf(startSaved?.apiKey ?: initialApiKey) }
   var model by remember {
     mutableStateOf(startSaved?.model ?: initialModel.ifBlank { startProvider.defaultModel })
@@ -79,22 +93,36 @@ fun ApiKeyDialog(
     mutableStateOf(startSaved?.baseUrl ?: initialBaseUrl.ifBlank { startProvider.defaultBaseUrl })
   }
 
-  fun selectProvider(next: ApiProvider) {
-    if (next == provider) return
-    val existing = savedConfigs[next.id]
-    provider = next
+  fun selectSlot(targetProvider: ApiProvider, targetSlotId: String) {
+    provider = targetProvider
+    activeSlotId = targetSlotId
+    val existing = savedConfigs[targetSlotId]
     if (existing != null) {
       apiKey = existing.apiKey
       model = existing.model
       baseUrl = existing.baseUrl
     } else {
       apiKey = ""
-      model = next.defaultModel
-      baseUrl = next.defaultBaseUrl
+      model = targetProvider.defaultModel
+      baseUrl = targetProvider.defaultBaseUrl
     }
   }
 
-  val isCurrentProviderSaved = savedConfigs[provider.id]?.isUsable == true
+  fun selectProvider(next: ApiProvider) {
+    if (next == provider && next != ApiProvider.CUSTOM) return
+    if (next == ApiProvider.CUSTOM) {
+      val firstCustom = customConfigs.firstOrNull()
+      if (firstCustom != null) {
+        selectSlot(ApiProvider.CUSTOM, firstCustom.slotId)
+      } else {
+        selectSlot(ApiProvider.CUSTOM, ApiProvider.newCustomSlotId())
+      }
+    } else {
+      selectSlot(next, next.id)
+    }
+  }
+
+  val isCurrentSlotSaved = savedConfigs[activeSlotId]?.isUsable == true
   val canSave = apiKey.isNotBlank() && model.isNotBlank() && baseUrl.isNotBlank()
 
   Dialog(onDismissRequest = onDismiss) {
@@ -102,7 +130,7 @@ fun ApiKeyDialog(
       Column(
         modifier =
           Modifier.fillMaxWidth()
-            .heightIn(max = 580.dp)
+            .heightIn(max = 600.dp)
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -134,7 +162,7 @@ fun ApiKeyDialog(
 
         Text(
           text =
-            "Save keys for multiple providers independently. Saved providers appear Live in your model list.",
+            "Save keys for multiple providers and unlimited Custom endpoints. Saved items appear Live in your model list.",
           style = MaterialTheme.typography.bodySmall,
           color = colors.textSecondary,
         )
@@ -152,7 +180,12 @@ fun ApiKeyDialog(
         ) {
           ApiProvider.entries.forEach { candidate ->
             val active = candidate == provider
-            val isSaved = savedConfigs[candidate.id]?.isUsable == true
+            val isSaved =
+              if (candidate == ApiProvider.CUSTOM) {
+                customConfigs.isNotEmpty()
+              } else {
+                savedConfigs[candidate.id]?.isUsable == true
+              }
             Surface(
               onClick = { selectProvider(candidate) },
               shape = RoundedCornerShape(999.dp),
@@ -181,7 +214,12 @@ fun ApiKeyDialog(
                   )
                 }
                 Text(
-                  text = candidate.label,
+                  text =
+                    if (candidate == ApiProvider.CUSTOM && customConfigs.size > 1) {
+                      "${candidate.label} (${customConfigs.size})"
+                    } else {
+                      candidate.label
+                    },
                   style = MaterialTheme.typography.labelMedium,
                   fontWeight = if (active || isSaved) FontWeight.SemiBold else FontWeight.Normal,
                   color =
@@ -191,6 +229,100 @@ fun ApiKeyDialog(
                       else -> colors.textPrimary
                     },
                 )
+              }
+            }
+          }
+        }
+
+        // Custom endpoints switcher + "+ Add new" button
+        if (provider == ApiProvider.CUSTOM) {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "Saved Custom APIs (${customConfigs.size})",
+              style = MaterialTheme.typography.labelMedium,
+              color = colors.textSecondary,
+            )
+            FlowRow(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              customConfigs.forEach { cfg ->
+                val isSlotActive = cfg.slotId == activeSlotId
+                Surface(
+                  onClick = { selectSlot(ApiProvider.CUSTOM, cfg.slotId) },
+                  shape = RoundedCornerShape(999.dp),
+                  color =
+                    if (isSlotActive) {
+                      EmeraldConnected.copy(alpha = 0.16f)
+                    } else {
+                      colors.glassSurface
+                    },
+                  border =
+                    BorderStroke(
+                      1.dp,
+                      if (isSlotActive) EmeraldConnected else EmeraldConnected.copy(alpha = 0.45f),
+                    ),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  ) {
+                    Box(
+                      modifier =
+                        Modifier.size(6.dp)
+                          .background(EmeraldConnected, CircleShape)
+                    )
+                    Text(
+                      text = cfg.model,
+                      style = MaterialTheme.typography.labelMedium,
+                      fontWeight = if (isSlotActive) FontWeight.Bold else FontWeight.Medium,
+                      color = if (isSlotActive) EmeraldConnected else colors.textPrimary,
+                    )
+                  }
+                }
+              }
+
+              // "+ Add new" chip to create a fresh custom endpoint without overwriting existing ones
+              val isAddingNew = !isCurrentSlotSaved
+              Surface(
+                onClick = {
+                  if (!isAddingNew) {
+                    selectSlot(ApiProvider.CUSTOM, ApiProvider.newCustomSlotId())
+                  }
+                },
+                shape = RoundedCornerShape(999.dp),
+                color =
+                  if (isAddingNew) {
+                    colors.primaryAccent.copy(alpha = 0.16f)
+                  } else {
+                    colors.glassSurface
+                  },
+                border =
+                  BorderStroke(
+                    1.dp,
+                    if (isAddingNew) colors.primaryAccent else colors.glassBorder,
+                  ),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "Add new custom API",
+                    tint = if (isAddingNew) colors.primaryAccent else colors.textPrimary,
+                    modifier = Modifier.size(14.dp),
+                  )
+                  Text(
+                    text = "Add new",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isAddingNew) colors.primaryAccent else colors.textPrimary,
+                  )
+                }
               }
             }
           }
@@ -236,7 +368,7 @@ fun ApiKeyDialog(
               ApiProvider.OPENAI -> "Get a key at platform.openai.com. Model example: gpt-4o-mini"
               ApiProvider.ANTHROPIC -> "Get a key at console.anthropic.com. Model example: claude-sonnet-4-5"
               ApiProvider.OPENROUTER -> "OpenRouter uses one key for many models. Model example: openai/gpt-4o-mini"
-              ApiProvider.CUSTOM -> "Works with any OpenAI-compatible server (e.g. AgentRouter). Set Base URL and exact model name."
+              ApiProvider.CUSTOM -> "Add as many OpenAI-compatible servers as you want (AgentRouter, Groq, DeepSeek, etc.)."
             },
           style = MaterialTheme.typography.bodySmall,
           color = colors.textSecondary,
@@ -248,25 +380,29 @@ fun ApiKeyDialog(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           Button(
-            onClick = { onSave(provider.id, apiKey, model, baseUrl) },
+            onClick = { onSave(activeSlotId, apiKey, model, baseUrl) },
             enabled = canSave,
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = colors.primaryAccent),
             modifier = Modifier.weight(1f).testTag("api_key_save"),
           ) {
             Text(
-              if (isCurrentProviderSaved) "Update ${provider.label}" else "Save ${provider.label}",
+              if (isCurrentSlotSaved) "Update Key" else "Save Key",
               color = Color.White,
               fontWeight = FontWeight.SemiBold,
             )
           }
-          if (isCurrentProviderSaved) {
+          if (isCurrentSlotSaved) {
             TextButton(
               onClick = {
-                onRemoveProvider(provider.id)
-                apiKey = ""
-                model = provider.defaultModel
-                baseUrl = provider.defaultBaseUrl
+                onRemoveProvider(activeSlotId)
+                if (provider == ApiProvider.CUSTOM) {
+                  selectSlot(ApiProvider.CUSTOM, ApiProvider.newCustomSlotId())
+                } else {
+                  apiKey = ""
+                  model = provider.defaultModel
+                  baseUrl = provider.defaultBaseUrl
+                }
               },
               modifier = Modifier.testTag("api_key_clear"),
             ) {
