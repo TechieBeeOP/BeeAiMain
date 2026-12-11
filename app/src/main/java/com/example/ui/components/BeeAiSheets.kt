@@ -470,6 +470,7 @@ fun ModelSearchBottomSheet(
                             ModelBrandIcon(
                                 brand = model.brand,
                                 size = 24.dp,
+                                fallbackLabel = model.name,
                             )
 
                             Column(
