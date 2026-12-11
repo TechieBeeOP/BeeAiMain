@@ -317,10 +317,10 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
       )
     }
 
-      if (uiState.isSettingsOpen) {
+    if (uiState.isSettingsOpen) {
       SettingsDialog(
         isDarkTheme = uiState.isDarkTheme,
-        hasApiKey = uiState.apiKey.isNotBlank(),
+        hasApiKey = uiState.savedConfigs.isNotEmpty() || uiState.apiKey.isNotBlank(),
         onToggleTheme = { viewModel.toggleTheme(it) },
         onNewChat = { viewModel.startNewChat() },
         onOpenApiKeys = { viewModel.setApiKeyDialogOpen(true) },
@@ -335,8 +335,12 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
         initialApiKey = uiState.apiKey,
         initialModel = uiState.apiModel,
         initialBaseUrl = uiState.apiBaseUrl,
+        savedConfigs = uiState.savedConfigs,
         onSave = { providerId, key, model, baseUrl ->
           viewModel.saveApiConfig(providerId, key, model, baseUrl)
+        },
+        onRemoveProvider = { providerId ->
+          viewModel.removeProviderConfig(providerId)
         },
         onClear = { viewModel.clearApiConfig() },
         onDismiss = { viewModel.setApiKeyDialogOpen(false) },
@@ -349,7 +353,7 @@ fun BeeAiAppScreen(viewModel: BeeAiViewModel) {
       )
     }
 
-      uiState.zoomedMediaUrl?.let { url ->
+    uiState.zoomedMediaUrl?.let { url ->
       ZoomedMediaDialog(
         mediaUrl = url,
         onSave = { viewModel.saveGeneratedMedia(url) },
