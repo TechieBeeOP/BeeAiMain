@@ -1,4 +1,3 @@
-
 package com.example.ui.components
 
 import android.annotation.SuppressLint
@@ -23,14 +22,18 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
@@ -61,6 +64,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -134,6 +138,98 @@ fun BeeAiDrawerContent(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("New Chat")
+            }
+
+            HorizontalDivider(color = colors.glassBorder)
+
+            Text(
+                text = "Recent Chats (${conversations.size})",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textSecondary,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (conversations.isEmpty()) {
+                    item {
+                        Text(
+                            text = "No saved conversations yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                        )
+                    }
+                } else {
+                    items(
+                        items = conversations,
+                        key = { it.id },
+                    ) { item ->
+                        val isActive = item.id == activeConversationId
+                        Surface(
+                            onClick = {
+                                onSelectConversation(item.id)
+                                onCloseDrawer()
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isActive) {
+                                colors.primaryAccent.copy(alpha = 0.16f)
+                            } else {
+                                colors.glassSurface.copy(alpha = 0.65f)
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isActive) {
+                                    colors.primaryAccent.copy(alpha = 0.45f)
+                                } else {
+                                    colors.glassBorder
+                                },
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    tint = if (isActive) colors.primaryAccent else colors.textSecondary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+
+                                Text(
+                                    text = item.title.ifBlank { "Untitled Chat" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+
+                                IconButton(
+                                    onClick = { onDeleteConversation(item.id) },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete chat",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             HorizontalDivider(color = colors.glassBorder)
