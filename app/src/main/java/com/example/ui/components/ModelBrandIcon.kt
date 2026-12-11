@@ -40,7 +40,7 @@ fun ModelBrandIcon(
   val shape = RoundedCornerShape(size * 0.28f)
   val containerColor =
     when (brand) {
-      ModelBrand.MAX -> Color(0xFF1E293B)
+      ModelBrand.MAX -> Color(0xFF1E1B2E)
       ModelBrand.GLM -> Color(0xFF09090B)
       ModelBrand.MIMO -> Color(0xFFFF6900)
       ModelBrand.MAI -> Color(0xFF8B5A2B)
@@ -52,7 +52,7 @@ fun ModelBrandIcon(
 
   val borderColor =
     when (brand) {
-      ModelBrand.MAX,
+      ModelBrand.MAX -> Color(0x55FACC15)
       ModelBrand.GLM,
       ModelBrand.MIMO,
       ModelBrand.MAI,
@@ -69,13 +69,7 @@ fun ModelBrandIcon(
   ) {
     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
       when (brand) {
-        ModelBrand.MAX ->
-          Text(
-            text = "M",
-            color = Color.White,
-            fontSize = (size.value * 0.56f).sp,
-            fontWeight = FontWeight.ExtraBold,
-          )
+        ModelBrand.MAX -> BeeMaxEmblem(Modifier.fillMaxSize().padding(size * 0.14f))
         ModelBrand.GLM ->
           Text(
             text = "Z",
@@ -126,6 +120,81 @@ fun ModelBrandIcon(
         ModelBrand.KREA -> KreaApertureEmblem(Modifier.fillMaxSize().padding(size * 0.17f))
       }
     }
+  }
+}
+
+@Composable
+private fun BeeMaxEmblem(modifier: Modifier) {
+  Canvas(modifier = modifier) {
+    val w = size.width
+    val h = size.height
+
+    // Left & Right translucent wings
+    drawOval(
+      color = Color(0xCCBAE6FD),
+      topLeft = Offset(w * 0.08f, h * 0.26f),
+      size = Size(w * 0.34f, h * 0.26f),
+    )
+    drawOval(
+      color = Color(0xCCBAE6FD),
+      topLeft = Offset(w * 0.58f, h * 0.26f),
+      size = Size(w * 0.34f, h * 0.26f),
+    )
+
+    // Antennae
+    val antennaStroke = w * 0.07f
+    drawLine(
+      color = Color(0xFFFDE047),
+      start = Offset(w * 0.43f, h * 0.24f),
+      end = Offset(w * 0.32f, h * 0.08f),
+      strokeWidth = antennaStroke,
+      cap = StrokeCap.Round,
+    )
+    drawLine(
+      color = Color(0xFFFDE047),
+      start = Offset(w * 0.57f, h * 0.24f),
+      end = Offset(w * 0.68f, h * 0.08f),
+      strokeWidth = antennaStroke,
+      cap = StrokeCap.Round,
+    )
+
+    // Golden Bee Body
+    val bodyLeft = w * 0.27f
+    val bodyTop = h * 0.22f
+    val bodyW = w * 0.46f
+    val bodyH = h * 0.68f
+    drawOval(
+      brush = Brush.verticalGradient(listOf(Color(0xFFFDE047), Color(0xFFF59E0B))),
+      topLeft = Offset(bodyLeft, bodyTop),
+      size = Size(bodyW, bodyH),
+    )
+
+    // Dark Bee Stripes
+    val stripeStroke = h * 0.09f
+    drawLine(
+      color = Color(0xFF1E1B2E),
+      start = Offset(w * 0.31f, h * 0.48f),
+      end = Offset(w * 0.69f, h * 0.48f),
+      strokeWidth = stripeStroke,
+      cap = StrokeCap.Round,
+    )
+    drawLine(
+      color = Color(0xFF1E1B2E),
+      start = Offset(w * 0.33f, h * 0.67f),
+      end = Offset(w * 0.67f, h * 0.67f),
+      strokeWidth = stripeStroke,
+      cap = StrokeCap.Round,
+    )
+
+    // Stinger tip
+    val stinger =
+      Path().apply {
+        moveTo(w * 0.44f, h * 0.88f)
+        lineTo(w * 0.56f, h * 0.88f)
+        lineTo(w * 0.50f, h * 0.98f)
+        close()
+      }
+    drawPath(stinger, color = Color(0xFFF59E0B))
   }
 }
 
