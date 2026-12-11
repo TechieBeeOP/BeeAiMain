@@ -19,6 +19,7 @@ import org.json.JSONObject
  */
 object DirectApiClient {
   private val JSON = "application/json; charset=utf-8".toMediaType()
+  private const val AGENT_ROUTER_USER_AGENT = "Kilo-Code/5.3.0"
 
   private val client: OkHttpClient by lazy {
     OkHttpClient.Builder()
@@ -95,15 +96,18 @@ object DirectApiClient {
         .put("stream", false)
         .toString()
 
-    val request =
+    val requestBuilder =
       Request.Builder()
         .url(url)
         .header("Authorization", "Bearer ${config.apiKey.trim()}")
         .header("Content-Type", "application/json")
         .post(body.toRequestBody(JSON))
-        .build()
 
-    val json = execute(request)
+    if (base.contains("agentrouter.org", ignoreCase = true)) {
+      requestBuilder.header("User-Agent", AGENT_ROUTER_USER_AGENT)
+    }
+
+    val json = execute(requestBuilder.build())
     val choice = json.optJSONArray("choices")?.optJSONObject(0)
     val content =
       choice?.optJSONObject("message")?.optString("content").orEmpty().ifBlank {
@@ -128,16 +132,19 @@ object DirectApiClient {
         )
         .toString()
 
-    val request =
+    val requestBuilder =
       Request.Builder()
         .url(url)
         .header("x-api-key", config.apiKey.trim())
         .header("anthropic-version", "2023-06-01")
         .header("Content-Type", "application/json")
         .post(body.toRequestBody(JSON))
-        .build()
 
-    val json = execute(request)
+    if (base.contains("agentrouter.org", ignoreCase = true)) {
+      requestBuilder.header("User-Agent", AGENT_ROUTER_USER_AGENT)
+    }
+
+    val json = execute(requestBuilder.build())
     val blocks = json.optJSONArray("content")
     val text = StringBuilder()
     if (blocks != null) {
