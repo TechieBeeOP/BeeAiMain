@@ -81,19 +81,32 @@ data class DirectApiConfig(
 object DirectApiCatalog {
   fun isDirectApiModel(modelId: String): Boolean = modelId.startsWith(DIRECT_API_PREFIX)
 
+  fun providerIdFromModelId(modelId: String): String? {
+    if (!isDirectApiModel(modelId)) return null
+    val rest = modelId.removePrefix(DIRECT_API_PREFIX)
+    return rest.substringBefore(':', missingDelimiterValue = "").ifBlank { null }
+  }
+
   fun modelIdFor(providerId: String, model: String): String =
     DIRECT_API_PREFIX + providerId + ":" + model
 
-  fun toAiModel(config: DirectApiConfig): AiModel =
-    AiModel(
+  fun toAiModel(config: DirectApiConfig): AiModel {
+    val tabs =
+      if (config.provider == ApiProvider.GEMINI) {
+        setOf(ModelFilterTab.TEXT, ModelFilterTab.CODE, ModelFilterTab.IMAGE, ModelFilterTab.WEB)
+      } else {
+        setOf(ModelFilterTab.TEXT, ModelFilterTab.CODE, ModelFilterTab.WEB)
+      }
+    return AiModel(
       id = modelIdFor(config.provider.id, config.model),
       name = config.model,
-      provider = "${config.provider.label} · your key",
+      provider = config.provider.label,
       brand = config.provider.brand,
-      filterTabs = setOf(ModelFilterTab.TEXT),
+      filterTabs = tabs,
       capabilities = emptySet(),
       eloScore = 1500,
-      badge = "Your API",
+      badge = "Live",
       contextWindow = "Provider",
     )
+  }
 }
