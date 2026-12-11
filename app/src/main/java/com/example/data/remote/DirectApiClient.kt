@@ -6,7 +6,6 @@ import com.example.model.ApiProvider
 import com.example.model.ApiStyle
 import com.example.model.DirectApiConfig
 import java.util.concurrent.TimeUnit
-import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -62,13 +61,8 @@ object DirectApiClient {
       }
     }
 
-  /**
-   * Supports passing token and accountId directly, or combined in rawTokenOrCombined
-   * as "<TOKEN>:<ACCOUNT_ID>" or "<TOKEN>|<ACCOUNT_ID>".
-   */
   suspend fun generateCloudflareFluxImage(
     prompt: String,
-    seed: Int = Random.nextInt(1, Int.MAX_VALUE),
     accountId: String = "",
     apiToken: String = "",
   ): Result<ImagePayload> =
@@ -83,7 +77,9 @@ object DirectApiClient {
               val parts = rawTokenInput.split("|", limit = 2)
               parts[0].trim() to parts.getOrElse(1) { "" }.trim()
             }
-            rawAccountInput.isBlank() && rawTokenInput.contains(":") && !rawTokenInput.startsWith("http") -> {
+            rawAccountInput.isBlank() &&
+              rawTokenInput.contains(":") &&
+              !rawTokenInput.startsWith("http") -> {
               val parts = rawTokenInput.split(":", limit = 2)
               parts[0].trim() to parts.getOrElse(1) { "" }.trim()
             }
@@ -106,7 +102,6 @@ object DirectApiClient {
         val body =
           JSONObject()
             .put("prompt", cleanPrompt)
-            .put("seed", seed)
             .toString()
 
         val request =
