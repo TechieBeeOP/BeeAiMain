@@ -38,17 +38,17 @@ object DirectApiClient {
   suspend fun complete(
     config: DirectApiConfig,
     prompt: String,
-    image: ImagePayload? = null,
+    images: List<ImagePayload> = emptyList(),
     audio: AudioPayload? = null,
   ): Result<String> =
     withContext(Dispatchers.IO) {
       runCatching {
         if (!config.isUsable) {
-          throw DirectApiException("Add your Gemini API key in Settings first.")
+          throw DirectApiException("Add your API key in Settings first.")
         }
         when (config.provider.style) {
-          ApiStyle.GEMINI -> callGemini(config, prompt, image, audio)
-          ApiStyle.OPENAI -> callOpenAiCompatible(config, prompt, image)
+          ApiStyle.GEMINI -> callGemini(config, prompt, images, audio)
+          ApiStyle.OPENAI -> callOpenAiCompatible(config, prompt, images)
           ApiStyle.ANTHROPIC -> callAnthropic(config, prompt)
         }
       }
@@ -57,7 +57,7 @@ object DirectApiClient {
   suspend fun generateGeminiNativeImage(
     config: DirectApiConfig,
     prompt: String,
-    referenceImage: ImagePayload? = null,
+    referenceImages: List<ImagePayload> = emptyList(),
   ): Result<ImagePayload> =
     withContext(Dispatchers.IO) {
       runCatching {
@@ -67,9 +67,8 @@ object DirectApiClient {
 
         val base =
           config.baseUrl.trim().trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com" }
-        val cleanPrompt = prompt.trim().ifEmpty { "Create an artistic variation of this image" }
+        val cleanPrompt = prompt.trim().ifEmpty { "Create an artistic variation of these images" }
 
-        // ১. ইউজারের API Key দিয়ে Google থেকে লাইভ ইমেজ মডেলগুলোর তালিকা খুঁজে বের করা
         val discoveredModels = discoverGeminiImageModels(base, config.apiKey.trim())
         val fallbackList =
           listOf(
@@ -93,7 +92,7 @@ object DirectApiClient {
                 apiKey = config.apiKey.trim(),
                 modelName = modelName,
                 prompt = cleanPrompt,
-                referenceImage = referenceImage,
+                referenceImages = referenceImages,
               )
             }
 
@@ -157,20 +156,22 @@ object DirectApiClient {
     apiKey: String,
     modelName: String,
     prompt: String,
-    referenceImage: ImagePayload?,
+    referenceImages: List<ImagePayload>,
   ): Result<ImagePayload> =
     runCatching {
       val url = "$base/v1beta/models/$modelName:generateContent?key=$apiKey"
       val partsArray = JSONArray()
-      if (referenceImage != null && referenceImage.base64Data.isNotBlank()) {
-        partsArray.put(
-          JSONObject().put(
-            "inline_data",
-            JSONObject()
-              .put("mime_type", referenceImage.mimeType)
-              .put("data", referenceImage.base64Data),
+      for (img in referenceImages) {
+        if (img.base64Data.isNotBlank()) {
+          partsArray.put(
+            JSONObject().put(
+              "inline_data",
+              JSONObject()
+                .put("mime_type", img.mimeType)
+                .put("data", img.base64Data),
+            )
           )
-        )
+        }
       }
       partsArray.put(JSONObject().put("text", prompt))
 
@@ -277,7 +278,7 @@ object DirectApiClient {
   private fun callGemini(
     config: DirectApiConfig,
     prompt: String,
-    image: ImagePayload? = null,
+    images: List<ImagePayload> = emptyList(),
     audio: AudioPayload? = null,
   ): String {
     val base = config.baseUrl.trim().trimEnd('/')
@@ -285,15 +286,17 @@ object DirectApiClient {
       "$base/v1beta/models/${config.model.trim()}:generateContent?key=${config.apiKey.trim()}"
 
     val partsArray = JSONArray()
-    if (image != null && image.base64Data.isNotBlank()) {
-      partsArray.put(
-        JSONObject().put(
-          "inline_data",
-          JSONObject()
-            .put("mime_type", image.mimeType)
-            .put("data", image.base64Data),
+    for (img in images) {
+      if (img.base64Data.isNotBlank()) {
+        partsArray.put(
+          JSONObject().put(
+            "inline_data",
+            JSONObject()
+              .put("mime_type", img.mimeType)
+              .put("data", img.base64Data),
+          )
         )
-      )
+      }
     }
     if (audio != null && audio.base64Data.isNotBlank()) {
       partsArray.put(
@@ -338,7 +341,7 @@ object DirectApiClient {
   private fun callOpenAiCompatible(
     config: DirectApiConfig,
     prompt: String,
-    image: ImagePayload? = null,
+    images: List<ImagePayload> = emptyList(),
   ): String {
     val modelName = config.model.trim()
     if (modelName.startsWith("gpt-6", ignoreCase = true) ||
@@ -348,7 +351,7 @@ object DirectApiClient {
     }
 
     return try {
-      callOpenAiChatCompletions(config, prompt, image)
+      callOpenAiChatCompletions(config, prompt, images)
     } catch (e: DirectApiException) {
       if (e.message?.contains("/v1/responses", ignoreCase = true) == true) {
         callOpenAiResponses(config, prompt)
@@ -361,7 +364,7 @@ object DirectApiClient {
   private fun callOpenAiChatCompletions(
     config: DirectApiConfig,
     prompt: String,
-    image: ImagePayload? = null,
+    images: List<ImagePayload> = emptyList(),
   ): String {
     val base = config.baseUrl.trim().trimEnd('/')
     val url =
@@ -377,18 +380,21 @@ object DirectApiClient {
       )
     }
 
-    if (image != null && image.base64Data.isNotBlank() && !isAgentRouter(base)) {
+    val validImages = images.filter { it.base64Data.isNotBlank() }
+    if (validImages.isNotEmpty() && !isAgentRouter(base)) {
       val contentArr =
         JSONArray()
           .put(JSONObject().put("type", "text").put("text", finalPrompt))
-          .put(
-            JSONObject()
-              .put("type", "image_url")
-              .put(
-                "image_url",
-                JSONObject().put("url", "data:${image.mimeType};base64,${image.base64Data}"),
-              )
-          )
+      for (img in validImages) {
+        contentArr.put(
+          JSONObject()
+            .put("type", "image_url")
+            .put(
+              "image_url",
+              JSONObject().put("url", "data:${img.mimeType};base64,${img.base64Data}"),
+            )
+        )
+      }
       messages.put(JSONObject().put("role", "user").put("content", contentArr))
     } else {
       messages.put(JSONObject().put("role", "user").put("content", finalPrompt))
